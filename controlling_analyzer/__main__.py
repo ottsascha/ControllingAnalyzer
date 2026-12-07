@@ -24,6 +24,13 @@ def main():
     p.add_argument("--exact-stations", action="store_true", help="Stationskürzel-Konfiguration deaktivieren")
     p.add_argument("--expected-period", action="append", type=period_arg, default=[], metavar="JJJJ-MM")
     p.add_argument("--known-cost-type", action="append", help="Bekannte Kostenart (wiederholbar)")
+    p.add_argument("--report-summary", action="store_true", help="Geprüfte Standardberichts-Kennzahlen anzeigen")
+    p.add_argument("--pdf", metavar="PFAD", help="Standardbericht als PDF speichern")
+    p.add_argument("--pptx", metavar="PFAD", help="Standardbericht als editierbare PowerPoint-Datei speichern")
+    p.add_argument("--profile", choices=("management", "standard", "detail"), default="detail", help="Berichtsumfang (Standard: detail)")
+    p.add_argument("--design", choices=("neutral", "dhzc"), default="neutral", help="Gestaltung für PDF und PowerPoint")
+    p.add_argument("--report-year", type=int, help="Berichtsjahr bei mehrjährigem Export")
+    p.add_argument("--report-period", action="append", type=period_arg, metavar="JJJJ-MM", help="Berichtsmonat (wiederholbar)")
     args = p.parse_args()
     try:
         pairs = {}
@@ -61,6 +68,49 @@ def main():
           "MÖGLICH" if assessment.quality.can_generate_report else "GESPERRT")
     if not assessment.quality.can_generate_report:
         raise SystemExit(2)
+    if args.report_summary or args.pdf or args.pptx:
+        from .analytics import ReportConfig, build_standard_report
+
+        def money(cents):
+            sign = "-" if cents < 0 else ""
+            euros, cent = divmod(abs(cents), 100)
+            return f"{sign}{euros:,}".replace(",", ".") + f",{cent:02d} EUR"
+
+        try:
+            report = build_standard_report(r, ReportConfig(
+                cost_centers=assessment.quality.resolved_cost_centers,
+                year=args.report_year,
+                periods=tuple(args.report_period) if args.report_period is not None else None,
+            ), station_aliases={}, known_cost_types=args.known_cost_type,
+                expected_periods=args.expected_period)
+        except ImportValidationError as exc:
+            p.exit(2, f"Bericht gesperrt: {exc}\n")
+        print("\n=== STANDARDBERICHT (KENNZAHLEN) ===")
+        print("Stationen:", ", ".join(report.group.cost_centers))
+        print("Berichtsmonate:", ", ".join(map(str, report.periods)))
+        print("Gesamtkosten:", money(report.group.total_cents))
+        print("Einzelstationen:")
+        for scope in report.stations:
+            print(f"  {scope.cost_centers[0]}: {money(scope.total_cents)}")
+        print("Monatskosten:")
+        for period, amount in zip(report.periods, report.group.monthly_cents):
+            print(f"  {period}: {money(amount)}")
+        print("Kostenarten:")
+        for category in report.group.categories:
+            print(f"  {category.name}: {money(category.total_cents)}")
+        print("Top 10 über alle Kostenarten:")
+        for rank, item in enumerate(report.group.top(10), 1):
+            print(f"  {rank}. {item.label}: {money(item.total_cents)}")
+        print("Berichts-Plausibilitätsprüfung: BESTANDEN")
+        if args.pdf or args.pptx:
+            from .reporting import export_pdf, export_pptx
+            try:
+                if args.pdf:
+                    print("PDF:", export_pdf(report, args.pdf, profile=args.profile, design=args.design))
+                if args.pptx:
+                    print("PPTX:", export_pptx(report, args.pptx, profile=args.profile, design=args.design))
+            except (ImportValidationError, OSError, ValueError, ImportError) as exc:
+                p.exit(2, f"Export fehlgeschlagen: {exc}\n")
 
 
 if __name__ == "__main__":

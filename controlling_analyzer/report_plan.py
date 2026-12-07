@@ -1,0 +1,165 @@
+"""Shared, renderer-independent pages for the standard PDF and PPTX reports."""
+from dataclasses import dataclass
+from textwrap import wrap
+
+from .analytics import StandardReport, validate_report
+from .models import Period
+
+COLORS = ("#135B86", "#E29036", "#258D82", "#8B5AA6", "#AD5461")
+NAVY = "#12324C"
+MUTED = "#52697A"
+SOURCE = "Quelle: lokaler Controlling-Export | Nettokosten in EUR"
+PROFILES = ("management", "standard", "detail")
+PROFILE_NAMES = {"management": "Managementbericht", "standard": "Standardbericht", "detail": "Detailbericht"}
+
+
+def money(cents):
+    sign = "-" if cents < 0 else ""
+    euros, cent = divmod(abs(cents), 100)
+    return f"{sign}{euros:,}".replace(",", ".") + f",{cent:02d} EUR"
+
+
+@dataclass(frozen=True)
+class Series:
+    label: str
+    cents: tuple[int | None, ...]
+
+
+@dataclass(frozen=True)
+class ChartSpec:
+    kind: str  # bar or line
+    categories: tuple[str, ...]
+    series: tuple[Series, ...]
+
+
+@dataclass(frozen=True)
+class Page:
+    title: str
+    scope: str
+    chart: ChartSpec | None = None
+    lines: tuple[str, ...] = ()
+    metric: str = ""
+    note: str = ""
+
+
+def compact(text, max_chars=43):
+    text = " ".join(text.split())
+    return text if len(text) <= max_chars else text[:max_chars - 3] + "..."
+
+
+def period_label(periods):
+    months = ", ".join(f"{p.month:02d}" for p in periods)
+    return f"{periods[0].year} | Monate: {months}"
+
+
+def _chunks(lines, size):
+    return [lines[i:i + size] for i in range(0, len(lines), size)]
+
+
+def _text_pages(title, scope, lines, *, metric="", note=""):
+    wrapped = tuple(part for line in lines for part in (wrap(line, 88) or [""]))
+    chunks = _chunks(wrapped, 11 if not metric else 8) or [()]
+    return [Page(title if idx == 0 else title + " (Fortsetzung)", scope,
+                 lines=chunk, metric=metric if idx == 0 else "", note=note)
+            for idx, chunk in enumerate(chunks)]
+
+
+def build_report_pages(report: StandardReport, profile="detail"):
+    validate_report(report)
+    if profile not in PROFILES:
+        raise ValueError(f"Unbekanntes Berichtsprofil: {profile}")
+    pages = []
+    group = report.group
+    scope = f"Stationsgruppe ({len(group.cost_centers)} Kostenstellen)"
+    periods = report.periods
+    all_months = tuple(Period(periods[0].year, m) for m in range(periods[0].month, periods[-1].month + 1))
+    missing = set(all_months) - set(periods)
+    month_labels = tuple(f"{p.month:02d}/{str(p.year)[2:]}" for p in all_months)
+    date_note = "Lücken = nicht im Bericht enthaltene Monate; keine Nullwerte." if missing else "Monatswerte der ausgewählten Berichtsmonate."
+
+    def line(title, context, labels, amounts, note=""):
+        series = tuple(Series(label, tuple(dict(zip(periods, values)).get(p) for p in all_months))
+                       for label, values in zip(labels, amounts))
+        pages.append(Page(title, context, ChartSpec("line", month_labels, series),
+                          note=" ".join(filter(None, (note, date_note)))))
+
+    def bar(title, context, labels, amounts, note="", *, ranks=False):
+        if not labels:
+            return
+        prefix = tuple(f"{i + 1}. " for i in range(len(labels))) if ranks else ("",) * len(labels)
+        full = tuple(p + s for p, s in zip(prefix, labels))
+        # Two-line category labels avoid most separate label pages.
+        wrapped = [wrap(s, 43) or [""] for s in full]
+        short = tuple("\n".join(parts if len(parts) <= 2 else [parts[0], compact(" ".join(parts[1:]), 43)])
+                      for parts in wrapped)
+        clipped = any(len(parts) > 2 for parts in wrapped)
+        pages.append(Page(title, context, ChartSpec("bar", short, (Series("Nettokosten (EUR)", tuple(amounts)),)),
+                          note=note + (" Vollständige Bezeichnungen auf der Folgeseite." if clipped else "")))
+        if clipped:
+            pages.extend(_text_pages("Bezeichnungen zum Diagramm", context, full))
+
+    pages.extend(_text_pages("Controlling-" + PROFILE_NAMES[profile], scope + " | Gesamtkosten",
+        [f"Datenqualität: {report.quality.status}", f"Berichtszeitraum: {period_label(periods)}",
+         "Ausgewählte Kostenstellen:", *group.cost_centers], metric=money(group.total_cents),
+        note="Nettokosten einschließlich Gutschriften und Korrekturen; keine Hochrechnung."))
+    for batch in _chunks(report.stations, 10):
+        bar("Kosten je Station", scope, [s.cost_centers[0] for s in batch], [s.total_cents for s in batch])
+    line("Gesamtkosten im Monatsverlauf", scope, ("Nettokosten (EUR)",), (group.monthly_cents,))
+    categories = sorted(group.categories, key=lambda c: (-c.total_cents, c.name))
+    if profile == "management" and len(categories) > 10:
+        first, rest = categories[:9], categories[9:]
+        bar("Wesentliche Kostenarten", scope, [c.name for c in first] + [f"Übrige Kostenarten ({len(rest)})"],
+            [c.total_cents for c in first] + [sum(c.total_cents for c in rest)])
+    else:
+        for batch in _chunks(categories, 10):
+            bar("Kosten nach Kostenart", scope, [c.name for c in batch], [c.total_cents for c in batch])
+    items = group.top(10)
+    bar("Top 10 über alle Kostenarten", scope, [i.label for i in items], [i.total_cents for i in items], ranks=True)
+    if profile == "management":
+        for batch in _chunks(report.stations, 5):
+            line("Stationskosten im Vergleich", scope, [compact(s.cost_centers[0], 38) for s in batch],
+                 [s.monthly_cents for s in batch])
+        for station in report.stations:
+            items = station.top(5)
+            bar("Top 5 Kostentreiber je Station", station.cost_centers[0], [i.label for i in items],
+                [i.total_cents for i in items], ranks=True)
+    for category in (() if profile == "management" else group.categories):
+        context = f"{scope} | {category.name}"
+        items = category.top(5)
+        bar("Top 5 Positionen", context, [i.label for i in items], [i.total_cents for i in items], ranks=True)
+        full = tuple(f"{n + 1}. {i.label}" for n, i in enumerate(items))
+        short = tuple(compact(s, 36) for s in full)
+        line("Monatsverlauf der Top 5", context, short, [i.monthly_cents for i in items],
+             "Feste Rangfolge des Berichtszeitraums. Bezeichnungen wie im vorherigen Balkendiagramm.")
+    for station in (() if profile == "management" else report.stations):
+        context = station.cost_centers[0]
+        pages.extend(_text_pages("Einzelstation", context + " | Gesamtkosten", [
+            f"Berichtszeitraum: {period_label(periods)}",
+            f"Kostenarten mit Buchungen: {len(station.categories)}",
+            *( ["Keine Buchungen im ausgewählten Zeitraum."] if not station.items else [])],
+            metric=money(station.total_cents)))
+        line("Stationskosten im Monatsverlauf", context, ("Nettokosten (EUR)",), (station.monthly_cents,))
+        for category in station.categories:
+            context = f"{station.cost_centers[0]} | {category.name}"
+            items = category.top(10)
+            bar("Top 10 Positionen", context, [i.label for i in items], [i.total_cents for i in items], ranks=True)
+            for idx, item in enumerate(items if profile == "detail" else (), 1):
+                # Full item identity on the chart page, not just in a legend.
+                line(f"Monatsverlauf | Rang {idx}", context,
+                     (compact(item.label, 36),), (item.monthly_cents,),
+                     f"Periodensumme: {money(item.total_cents)}.")
+                pages[-1] = Page(pages[-1].title, context, pages[-1].chart,
+                            lines=tuple(wrap(item.label, 88))[:2], note=pages[-1].note + (" Vollständige Bezeichnung auf der Folgeseite." if len(wrap(item.label, 88)) > 2 else ""))
+                if len(wrap(item.label, 88)) > 2:
+                    pages.extend(_text_pages("Vollständige Positionsbezeichnung", context, [item.label]))
+    findings = []
+    for f in report.quality.findings:
+        count = f" ({f.count})" if f.count is not None else ""
+        findings.append(f"[{f.severity}] {f.message}{count}")
+        findings.extend(f"    {detail}" for detail in f.details)
+    pages.extend(_text_pages("Datenqualität und Plausibilität", "Gesamter Quellexport / Berichtsauswahl",
+        [f"Ampel: {report.quality.status}", "Importbefunde beziehen sich auf den gesamten Export. Berichtszahlen beziehen sich auf die Auswahl.",
+         "Die Ampel bestätigt die definierten Prüfungen, nicht die Vollständigkeit des Quellsystems.",
+         "Rankings nach Nettokosten des gesamten Berichtszeitraums; keine Mengenanalyse.",
+         "Materialnummern gruppiert; innerhalb der Kostenarten bleiben Zuordnungen getrennt.", *findings]))
+    return tuple(pages)
