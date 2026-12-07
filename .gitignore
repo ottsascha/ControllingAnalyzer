@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.DS_Store
+.env
+private_data/
+output/
+build/
+dist/
+*.xlsx
+*.xls
+*.xlsm
+*.csv
+*.pdf
+*.pptx
+*.log
