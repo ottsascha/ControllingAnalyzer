@@ -40,6 +40,10 @@ class ImportResult:
     empty_amount_rows: int
     issues: Counter
     source_sheet: str | None = None
+    source_cost_centers: tuple[str, ...] = ()
+    source_cost_types: tuple[str, ...] = ()
+    source_amount_cells: int | None = None
+    source_station_period_totals: dict[tuple[str, Period], int] | None = None
 
     @property
     def total_cents(self):

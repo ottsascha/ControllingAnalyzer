@@ -1,4 +1,4 @@
-# Datenvertrag M2 – Version 0.2
+# Datenvertrag M2 – Version 0.3
 
 Stand: 07.12.2026. CSV- und XLSX-Import, noch keine Freigabe für produktive Berichte.
 
@@ -16,6 +16,8 @@ Der untersuchte XLSX-Export enthält Jan–Nov, 82.773 nichtleere Datenzeilen
 mit je einem Betrag. Metadaten sind teilweise numerische Ganzzahlen;
 alle Beträge sind numerische Excel-Zellen ohne Bruchteile eines Cents.
 Ein weiteres Tabellenblatt enthält keine erkannte Controlling-Kopfzeile.
+Der XLSX-Import Jan–Nov 2025 wurde lokal abgeglichen: alle 66
+Kostenstelle-Monat-Summen und die Gesamtsumme stimmen exakt überein.
 
 ## XLSX-Adapter
 
@@ -70,9 +72,41 @@ identische wiederholte Zeilen (bleiben erhalten), mehrere Monatswerte pro
 Zeile, vollständig leere Zeilen. Beträge und Artikelbezeichnungen werden
 im CLI-Test nicht gezeigt. Die Datei wird nur lesend geöffnet.
 
+## Strukturierter Qualitätsbericht (Ampel)
+
+Die zentrale Funktion `quality.inspect_file()` lädt CSV oder XLSX und
+liefert ein ImportAssessment mit ImportResult (oder None bei Importfehler)
+und QualityReport. Einzelne Befunde besitzen stabilen Code, Severity,
+verständlich formulierte Meldung, optionale Anzahl und lokale Details.
+Der Status ist unabhängig von UI und PDF. Der CLI-Prozess liefert bei ROT
+Exit-Code 2; ein künftiger Bericht muss vor Ausgabe
+`assessment.quality.require_valid()` aufrufen.
+
+| Status | Bedeutung | Beispiele |
+|---|---|---|
+| ROT | Bericht gesperrt | Strukturfehler, fehlende ausgewählte Station, fehlender explizit erforderlicher Monat, inkonsistente interne Kontrollen |
+| GELB | Bericht möglich mit Warnhinweisen | Identische Zeilen, wiederholte Buchungsschlüssel, unbekannte konfigurationsabhängige Kostenart, Monatslücke, unterschiedliche Jahresabdeckung, Station ohne Buchungen |
+| GRÜN | Keine Fehler oder Warnungen | Normale Gutschriften, Materialvarianten, optionale Metadaten oder leere Monatswerte bleiben informative Befunde |
+
+Der Importer erfasst unabhängige interne Kontrollgrößen vor Erstellung
+der Booking-Objekte: Zahl der Betragsfelder, Summen je Station und Periode
+sowie vorhandene Quell-Kostenstellen und Kostenarten. Die Qualitätsprüfung
+gleicht diese mit dem Buchungsmodell ab. Die Prüfung deckt interne
+Inkonsistenzen auf, ersetzt aber keinen unabhängigen externen
+Abgleich mit dem tatsächlichen Quellsystem.
+
+Ausgewählte Kostenstellen müssen in der Quelldatei enthalten sein.
+Eine vorhandene Station mit ausschließlich leeren Betragsfeldern gilt
+nicht als fehlend; sie erzeugt eine Warnung. Vorhandene Monate ohne
+Buchung sind keine fehlenden Monate. Explizit erwartete Monate können
+vorgegeben werden, ansonsten wird kein vollständiges Kalenderjahr
+vorausgesetzt. Unbekannte Kategorien werden nur relativ zu einer
+explizit angegebenen Liste bewertet. Wiederholte Buchungsschlüssel werden
+nicht entfernt und können legitime Mehrfachbuchungen darstellen.
+
 ## Offene Prüfungen vor Berichtsfreigabe
 
-- CSV-Abgleich erfolgt (siehe oben); XLSX-Abgleich lokal noch ausstehend.
+- Externe Abgleiche für CSV und XLSX erfolgt (siehe oben).
 - Originalexport mit Vorjahr prüfen.
 - Summenzeilen/-spalten anhand realer Exportvarianten zuverlässig erkennen
   und ggf. separate Summenabgleiche implementieren. Momentan werden bekannte
@@ -92,4 +126,7 @@ Im Projektordner:
 CLI-Aufruf: `python -m controlling_analyzer DATEI --year 2025` (CSV oder XLSX).
 Bei Bedarf: `--column-year 7=2025` (Monatsspalte 7 wird 2025 zugeordnet).
 Bei mehreren möglichen Tabellenblättern: `--sheet "Export"`.
+Die Prüfung bestimmter Kostenstellen lässt sich mit `--station W1i
+--station WD1i --station WD2i` aktivieren. Optional: `--expected-period
+2025-01` (wiederholbar) und `--known-cost-type` (wiederholbar).
 CSV benötigt keine Drittbibliotheken; XLSX benötigt openpyxl.

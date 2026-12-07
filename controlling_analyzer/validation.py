@@ -26,7 +26,11 @@ def split_position(text: str) -> tuple[str | None, str]:
 
 
 def looks_like_sum(value: str) -> bool:
-    return value.strip().casefold().rstrip(":") in {
+    label = value.strip().casefold().rstrip(":").strip()
+    if label in {
         "summe", "gesamt", "gesamtsumme", "zwischensumme",
-        "total", "subtotal", "grand total", "ergebnis"
-    }
+        "total", "subtotal", "grand total", "ergebnis", "gesamtergebnis",
+        "gesamtkosten"
+    }:
+        return True
+    return bool(re.match(r"^(?:summe|zwischen-?summe|gesamtsumme|gesamtergebnis|subtotal|grand total)(?:\s|:)", label))

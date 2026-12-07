@@ -85,6 +85,13 @@ def read_table(reader, *, year: int | None = None,
     issues = Counter()
     seen = set()
     aliases = defaultdict(set)
+    material_cost_types = defaultdict(set)
+    booking_keys = Counter()
+    centers = set()
+    cost_types = set()
+    source_totals = defaultdict(int)
+    amount_cells = 0
+    issues["missing_optional_columns"] = len(OPTIONAL - meta.keys())
     rows = empty = 0
     for line, row in enumerate(reader, header_row + 1):
         if not any(v.strip() for v in row):
@@ -98,6 +105,12 @@ def read_table(reader, *, year: int | None = None,
             raise ImportValidationError(f"Zeile {line}: mögliche Summenzeile; manuelle Prüfung erforderlich.")
         if any(not values[label] for label in REQUIRED):
             raise ImportValidationError(f"Zeile {line}: Pflichtwert fehlt.")
+        centers.add(values["Kostenstelle"])
+        cost_types.add(values["Kostenart"])
+        if any(not values[label] for label in OPTIONAL & meta.keys()):
+            issues["rows_with_empty_optional_values"] += 1
+        if values.get("CO-Belegnummer"):
+            booking_keys[tuple(values.get(label, "") for label in sorted(REQUIRED | OPTIONAL))] += 1
         key = tuple(v.strip() for v in row)
         if key in seen:
             issues["repeated_rows"] += 1
@@ -108,6 +121,7 @@ def read_table(reader, *, year: int | None = None,
             issues["rows_without_material_number"] += 1
         else:
             aliases[number].add(name)
+            material_cost_types[number].add(values["Kostenart"])
         count = 0
         for i, period in periods.items():
             value = row[i].strip()
@@ -119,6 +133,8 @@ def read_table(reader, *, year: int | None = None,
                 raise ImportValidationError(f"Zeile {line}, Spalte {i+1}: {exc}") from exc
             if cents < 0:
                 issues["negative_amounts"] += 1
+            amount_cells += 1
+            source_totals[(values["Kostenstelle"], period)] += cents
             bookings.append(Booking(
                 line, values["Kostenstelle"], values["Kostenart"],
                 values.get("Kostenart_1", ""), values.get("Kostenart_2", ""),
@@ -133,4 +149,14 @@ def read_table(reader, *, year: int | None = None,
     if not rows:
         raise ImportValidationError("Keine Datenzeilen.")
     issues["material_numbers_with_aliases"] = sum(len(v) > 1 for v in aliases.values())
-    return ImportResult(tuple(sorted(periods.values())), bookings, rows, empty, issues)
+    issues["material_numbers_in_multiple_cost_types"] = sum(
+        len(v) > 1 for v in material_cost_types.values()
+    )
+    issues["repeated_booking_keys"] = sum(n > 1 for n in booking_keys.values())
+    return ImportResult(
+        tuple(sorted(periods.values())), bookings, rows, empty, issues,
+        source_cost_centers=tuple(sorted(centers)),
+        source_cost_types=tuple(sorted(cost_types)),
+        source_amount_cells=amount_cells,
+        source_station_period_totals=dict(source_totals),
+    )
