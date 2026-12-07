@@ -1,6 +1,6 @@
-# Datenvertrag M2 – Version 0.1
+# Datenvertrag M2 – Version 0.2
 
-Stand: 07.12.2026. CSV-Import, noch keine Freigabe für produktive Berichte.
+Stand: 07.12.2026. CSV- und XLSX-Import, noch keine Freigabe für produktive Berichte.
 
 ## Beobachteter Referenzexport
 
@@ -9,6 +9,29 @@ Kostenart, CO-Belegzeilentext. Ergänzungsfelder: Kostenart_1, Kostenart_2,
 CO-Belegnummer. Die Bedeutung der Hierarchieebenen ist noch nicht endgültig
 bestätigt. Derzeitiger Export: Jan bis Okt, 82.773 Datenzeilen, 80.215
 nichtleere Monatsbeträge, 2.558 Zeilen ohne Beträge.
+
+Der CSV-Import wurde lokal am Referenzexport Jan–Okt 2025 geprüft:
+alle 60 Kostenstelle-Monat-Summen und die Gesamtsumme sind identisch.
+Der untersuchte XLSX-Export enthält Jan–Nov, 82.773 nichtleere Datenzeilen
+mit je einem Betrag. Metadaten sind teilweise numerische Ganzzahlen;
+alle Beträge sind numerische Excel-Zellen ohne Bruchteile eines Cents.
+Ein weiteres Tabellenblatt enthält keine erkannte Controlling-Kopfzeile.
+
+## XLSX-Adapter
+
+Nur lesender Zugriff über openpyxl. Eindeutige Kopfzeile in den ersten
+50 Zeilen eines Arbeitsblatts wird anhand der Pflichtspalten gesucht.
+Mehrere Kandidaten erfordern eine explizite Blattzuordnung; weitere
+Arbeitsblätter werden nicht importiert und als Hinweis gezählt.
+Numerische Beträge werden ohne Rundung in den gemeinsamen Geldparser
+überführt. Numerische Kennungen müssen ganzzahlig und innerhalb
+der verlässlichen Excel-Kennungslänge (bis zu 15 Dezimalstellen) liegen;
+sie werden als unformatierte Zeichenketten gespeichert. Textkennungen
+behalten führende Nullen. Monatsüberschriften können auch echte
+Excel-Datumszellen mit dem ersten Tag eines Monats sein.
+Formeln, Excel-Fehler, unbekannte Zelltypen, Daten außerhalb der
+Kopfzeile und nicht auf Cent genau darstellbare Beträge werden abgewiesen.
+CSV und XLSX verwenden dieselbe tabellarische Validierung.
 
 ## Interne Darstellung
 
@@ -49,9 +72,8 @@ im CLI-Test nicht gezeigt. Die Datei wird nur lesend geöffnet.
 
 ## Offene Prüfungen vor Berichtsfreigabe
 
-- Original-CSV lokal mit den bekannten Anzahlen und unabhängigen Summen
-  abgleichen.
-- Originalexport mit Vorjahr sowie XLSX prüfen und Adapter ergänzen.
+- CSV-Abgleich erfolgt (siehe oben); XLSX-Abgleich lokal noch ausstehend.
+- Originalexport mit Vorjahr prüfen.
 - Summenzeilen/-spalten anhand realer Exportvarianten zuverlässig erkennen
   und ggf. separate Summenabgleiche implementieren. Momentan werden bekannte
   Summenmarker bzw. unbekannte Zusatzspalten sicherheitshalber abgewiesen.
@@ -67,6 +89,7 @@ Im Projektordner:
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-CLI-Aufruf: `python -m controlling_analyzer DATEI --year 2026`.
+CLI-Aufruf: `python -m controlling_analyzer DATEI --year 2025` (CSV oder XLSX).
 Bei Bedarf: `--column-year 7=2025` (Monatsspalte 7 wird 2025 zugeordnet).
-Dieses Paket benötigt keine zusätzlichen Abhängigkeiten für CSV.
+Bei mehreren möglichen Tabellenblättern: `--sheet "Export"`.
+CSV benötigt keine Drittbibliotheken; XLSX benötigt openpyxl.

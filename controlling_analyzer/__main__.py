@@ -1,13 +1,14 @@
 import argparse
-from .importers import import_csv
+from .importers import import_file
 from .validation import ImportValidationError
 
 
 def main():
-    p = argparse.ArgumentParser(description="Lokaler CSV-Importtest")
+    p = argparse.ArgumentParser(description="Lokaler CSV- und XLSX-Importtest")
     p.add_argument("file")
     p.add_argument("--year", type=int)
     p.add_argument("--column-year", action="append", default=[], metavar="SPALTE=JAHR")
+    p.add_argument("--sheet", help="Tabellenblatt bei mehrdeutigen XLSX-Dateien")
     args = p.parse_args()
     try:
         pairs = {}
@@ -16,10 +17,12 @@ def main():
             if col in pairs:
                 raise ImportValidationError("Spaltenjahr doppelt angegeben.")
             pairs[col] = year
-        r = import_csv(args.file, year=args.year, column_years=pairs)
+        r = import_file(args.file, year=args.year, column_years=pairs, sheet=args.sheet)
     except (ImportValidationError, OSError, ValueError) as exc:
         p.exit(2, f"Import nicht möglich: {exc}\n")
     print("IMPORT ERFOLGREICH")
+    if r.source_sheet is not None:
+        print("Ignorierte zusätzliche Tabellenblätter:", r.issues["ignored_worksheets"])
     print("Perioden:", ", ".join(map(str, r.periods)))
     print("Datenzeilen:", r.source_rows)
     print("Buchungen:", len(r.bookings))

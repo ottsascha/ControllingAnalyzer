@@ -39,6 +39,7 @@ class ImportResult:
     source_rows: int
     empty_amount_rows: int
     issues: Counter
+    source_sheet: str | None = None
 
     @property
     def total_cents(self):
