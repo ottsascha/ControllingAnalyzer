@@ -1,4 +1,4 @@
-# Datenvertrag M2 – Version 0.3
+# Datenvertrag M2 – Version 0.4
 
 Stand: 07.12.2026. CSV- und XLSX-Import, noch keine Freigabe für produktive Berichte.
 
@@ -104,6 +104,29 @@ vorausgesetzt. Unbekannte Kategorien werden nur relativ zu einer
 explizit angegebenen Liste bewertet. Wiederholte Buchungsschlüssel werden
 nicht entfernt und können legitime Mehrfachbuchungen darstellen.
 
+## Auswahl der Kostenstellen
+
+Alle in der Quelle erkannten Kostenstellen stehen über
+`ImportResult.source_cost_centers` zur Verfügung. Beim Import wird
+keine Station herausgefiltert oder umbenannt. Die spätere Oberfläche
+zeigt nach dem Laden eine dynamische Mehrfachauswahlliste (Checkboxen)
+mit den Originalbezeichnungen, optional „Alle auswählen“ und „Auswahl
+aufheben“. Das optionale DHZC-Standardprofil wählt W1i, WD1i und WD2i;
+es darf die frei verfügbare Auswahl nicht einschränken.
+
+Die Konfiguration in `station_selection.py` ordnet die sechs
+bestätigten DHZC-Kürzel ihren exakten Quellbezeichnungen zu.
+Weitere Kostenstellen funktionieren weiterhin unmittelbar unter ihren
+Originalnamen; alternative Einrichtungen können eigene Aliase verwenden.
+Es gibt keine unscharfe oder Substring-Zuordnung. Bei mehrdeutigem
+Kürzel oder fehlender gewählter Station wird der Bericht gesperrt.
+Die aufgelösten Originalnamen sind für die Auswertung über
+`QualityReport.resolved_cost_centers` verfügbar. Für die spätere
+direkte Checkbox-Auswahl die Originalnamen mit
+`station_aliases={}` an `assess_quality()` übergeben, ohne erneuten
+Import. Keine Auswahl darf keinen Bericht auslösen; explizit leere
+Liste führt daher zu ROT. None bedeutet die vollständige Quellauswahl.
+
 ## Offene Prüfungen vor Berichtsfreigabe
 
 - Externe Abgleiche für CSV und XLSX erfolgt (siehe oben).
@@ -129,4 +152,5 @@ Bei mehreren möglichen Tabellenblättern: `--sheet "Export"`.
 Die Prüfung bestimmter Kostenstellen lässt sich mit `--station W1i
 --station WD1i --station WD2i` aktivieren. Optional: `--expected-period
 2025-01` (wiederholbar) und `--known-cost-type` (wiederholbar).
+Mit `--exact-stations` wird die Kürzelkonfiguration deaktiviert.
 CSV benötigt keine Drittbibliotheken; XLSX benötigt openpyxl.

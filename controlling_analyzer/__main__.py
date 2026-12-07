@@ -20,7 +20,8 @@ def main():
     p.add_argument("--year", type=int)
     p.add_argument("--column-year", action="append", default=[], metavar="SPALTE=JAHR")
     p.add_argument("--sheet", help="Tabellenblatt bei mehrdeutigen XLSX-Dateien")
-    p.add_argument("--station", action="append", default=[], help="Erforderliche Kostenstelle (wiederholbar)")
+    p.add_argument("--station", action="append", help="Erforderliche Kostenstelle oder konfiguriertes Kürzel (wiederholbar)")
+    p.add_argument("--exact-stations", action="store_true", help="Stationskürzel-Konfiguration deaktivieren")
     p.add_argument("--expected-period", action="append", type=period_arg, default=[], metavar="JJJJ-MM")
     p.add_argument("--known-cost-type", action="append", help="Bekannte Kostenart (wiederholbar)")
     args = p.parse_args()
@@ -35,6 +36,7 @@ def main():
             args.file, year=args.year, column_years=pairs, sheet=args.sheet,
             selected_cost_centers=args.station, expected_periods=args.expected_period,
             known_cost_types=args.known_cost_type,
+            station_aliases={} if args.exact_stations else None,
         )
     except (ImportValidationError, OSError, ValueError) as exc:
         p.exit(2, f"Import nicht möglich: {exc}\n")
@@ -46,6 +48,7 @@ def main():
         print("Buchungen:", len(r.bookings))
         print("Zeilen ohne Betrag:", r.empty_amount_rows)
         print("Kostenstellen:", len(r.source_cost_centers))
+        print("Ausgewählte Kostenstellen:", len(assessment.quality.resolved_cost_centers))
         print("Kostenarten:", len(r.source_cost_types))
     else:
         print("IMPORT NICHT MÖGLICH")

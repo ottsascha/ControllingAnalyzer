@@ -5,6 +5,7 @@ from enum import StrEnum
 
 from .importers import import_file
 from .models import ImportResult, Period
+from .station_selection import resolve_station_selection
 from .validation import ImportValidationError
 
 
@@ -26,6 +27,7 @@ class Finding:
 @dataclass(frozen=True)
 class QualityReport:
     findings: tuple[Finding, ...]
+    resolved_cost_centers: tuple[str, ...] = ()
 
     @property
     def status(self) -> str:
@@ -68,9 +70,10 @@ ISSUE_RULES = {
 
 def assess_quality(
     result: ImportResult, *,
-    selected_cost_centers=(),
+    selected_cost_centers=None,
     expected_periods=(),
     known_cost_types=None,
+    station_aliases=None,
 ) -> QualityReport:
     findings = []
 
@@ -110,12 +113,21 @@ def assess_quality(
         add("source_control_passed", Severity.INFO, "Interner Abgleich der Betragsfelder und Stations-Monats-Summen bestanden.",
             len(imported_totals))
 
-    selected = set(selected_cost_centers)
-    missing_centers = selected - source_centers
-    if missing_centers:
+    requested = None if selected_cost_centers is None else tuple(selected_cost_centers)
+    selection = resolve_station_selection(source_centers, requested, aliases=station_aliases)
+    selected = set(selection.selected)
+    if requested is not None and not requested:
+        add("no_selected_cost_centers", Severity.ERROR, "Keine Kostenstelle ausgewählt.")
+    if selection.missing:
         add("missing_selected_cost_centers", Severity.ERROR, "Ausgewählte Kostenstellen fehlen im Export.",
-            len(missing_centers), sorted(missing_centers))
-    empty_centers = (selected or source_centers) & (source_centers - booked_centers)
+            len(selection.missing), selection.missing)
+    if selection.ambiguous:
+        add("ambiguous_selected_cost_centers", Severity.ERROR, "Mehrdeutige Stationszuordnung; Original-Kostenstelle auswählen.",
+            len(selection.ambiguous), selection.ambiguous)
+    if requested is not None and selected:
+        add("selected_cost_centers_resolved", Severity.INFO, "Ausgewählte Kostenstellen eindeutig zugeordnet.",
+            len(selected), selection.selected)
+    empty_centers = selected & (source_centers - booked_centers)
     if empty_centers:
         add("cost_centers_without_bookings", Severity.WARNING, "Vorhandene Kostenstellen ohne Buchungen im gesamten Export.",
             len(empty_centers), sorted(empty_centers))
@@ -150,11 +162,12 @@ def assess_quality(
         count = result.issues[code]
         if count:
             add(code, level, message, count)
-    return QualityReport(tuple(findings))
+    return QualityReport(tuple(findings), selection.selected)
 
 
 def inspect_file(path, *, year=None, column_years=None, sheet=None,
-                 selected_cost_centers=(), expected_periods=(), known_cost_types=None):
+                 selected_cost_centers=None, expected_periods=(), known_cost_types=None,
+                 station_aliases=None):
     """Return a structured RED assessment even when parsing fails."""
     try:
         result = import_file(path, year=year, column_years=column_years, sheet=sheet)
@@ -169,4 +182,5 @@ def inspect_file(path, *, year=None, column_years=None, sheet=None,
     return ImportAssessment(result, assess_quality(
         result, selected_cost_centers=selected_cost_centers,
         expected_periods=expected_periods, known_cost_types=known_cost_types,
+        station_aliases=station_aliases,
     ))
