@@ -10,7 +10,7 @@ from pptx import Presentation
 
 from controlling_analyzer.analytics import ReportConfig, build_standard_report
 from controlling_analyzer.importers import import_csv
-from controlling_analyzer.report_plan import build_report_pages
+from controlling_analyzer.report_plan import build_report_pages, _text_pages
 from controlling_analyzer.reporting import export_pdf, export_pptx
 from controlling_analyzer.validation import ImportValidationError
 
@@ -153,6 +153,51 @@ class ReportingTests(unittest.TestCase):
         top = next(p.chart for p in pages if p.title == "Top 10 über alle Kostenarten")
         self.assertTrue(any("\n" in label for label in top.categories))
         self.assertFalse(any(p.title == "Bezeichnungen zum Diagramm" for p in pages))
+
+    def test_six_station_management_summary_and_compare(self):
+        path = self.directory / "six_stations.csv"
+        centers = tuple(f"Teststation {i} (Intensivbereich)" for i in range(1, 7))
+        with path.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream, delimiter=";")
+            writer.writerow(["Kostenstelle", "Kostenart", "CO-Belegzeilentext", "Jan 2025", "Feb 2025"])
+            for idx, name in enumerate(centers, 1):
+                writer.writerow([name, "Material", "001 / Testprodukt", idx, 2 * idx])
+        report = build_standard_report(import_csv(path), ReportConfig(centers), station_aliases={})
+        pages = build_report_pages(report, "management")
+        self.assertTrue(all(center in pages[0].lines for center in centers))
+        self.assertEqual(len([p for p in pages if p.title.startswith("Controlling-Managementbericht")]), 1)
+        comparison = [p for p in pages if p.title.startswith("Stationskosten im Vergleich")]
+        self.assertEqual([len(p.chart.series) for p in comparison], [3, 3])
+        self.assertEqual([p.title for p in comparison],
+                         ["Stationskosten im Vergleich (1/2)", "Stationskosten im Vergleich (2/2)"])
+        series = tuple(s for p in comparison for s in p.chart.series)
+        self.assertEqual(tuple(s.label for s in series), centers)
+        self.assertEqual(tuple(sum(column) for column in zip(*(s.cents for s in series))),
+                         report.group.monthly_cents)
+        pdf = export_pdf(report, self.directory / "six-stations.pdf", profile="management", design="dhzc")
+        pptx = export_pptx(report, self.directory / "six-stations.pptx", profile="management", design="dhzc")
+        prs = Presentation(pptx)
+        self.assertEqual(len(prs.slides), len(pages) + 1)
+        import re
+        self.assertEqual(len(re.findall(rb"/Type /Page\b", pdf.read_bytes())), len(prs.slides))
+
+    def test_pagination_avoids_single_line_continuations(self):
+        lines = [f"Zeile {i}" for i in range(14)]
+        pages = _text_pages("Test", "Test", lines)
+        self.assertEqual(len(pages), 2)
+        self.assertGreaterEqual(len(pages[-1].lines), 3)
+        self.assertEqual([line for page in pages for line in page.lines], lines)
+        metric = _text_pages("Test", "Test", lines, metric="123 EUR")
+        self.assertLessEqual(len(metric[0].lines), 10)
+        self.assertGreaterEqual(len(metric[-1].lines), 3)
+        self.assertEqual([line for page in metric for line in page.lines], lines)
+
+    def test_single_station_comparison_identifies_scope(self):
+        result = import_csv(self.directory / "synthetic.csv", year=2025)
+        report = build_standard_report(result, ReportConfig(("Teststation A",)), station_aliases={})
+        page = next(p for p in build_report_pages(report, "management")
+                    if p.title == "Stationskosten im Monatsverlauf")
+        self.assertEqual(page.scope, "Teststation A")
 
 
 if __name__ == "__main__":

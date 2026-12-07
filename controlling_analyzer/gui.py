@@ -1,0 +1,508 @@
+"""Desktop GUI for the local Controlling Analyzer (M4a)."""
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QThread, Signal, QUrl
+from PySide6.QtGui import QDesktopServices, QTextCursor
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
+    QGroupBox, QLabel, QPushButton, QListWidget, QListWidgetItem, QComboBox,
+    QCheckBox, QLineEdit, QPlainTextEdit, QFileDialog, QMessageBox,
+    QInputDialog, QProgressBar, QSplitter, QScrollArea, QFrame, QLayout,
+)
+
+from .analytics import ReportConfig
+from .gui_workflow import load_source, output_paths, create_reports
+from .station_selection import DHZC_DEFAULT_REPORT_STATIONS, resolve_station_selection
+
+MONTH_NAMES = ("Januar", "Februar", "März", "April", "Mai", "Juni",
+               "Juli", "August", "September", "Oktober", "November", "Dezember")
+
+
+class Job(QThread):
+    progress = Signal(str)
+
+    def __init__(self, action, parent=None):
+        super().__init__(parent)
+        self.action = action
+        self.value = None
+        self.error = None
+
+    def run(self):
+        try:
+            self.value = self.action(self.progress.emit)
+        except Exception as exc:
+            self.error = str(exc) or type(exc).__name__
+
+
+def button(text, action):
+    widget = QPushButton(text)
+    widget.clicked.connect(action)
+    return widget
+
+
+class MonthGrid(QWidget):
+    """Keep all available months visible, without a scrolling list."""
+    changed = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.boxes = {}
+        self.grid = QGridLayout(self)
+        self.grid.setContentsMargins(2, 2, 2, 2)
+        self.grid.setHorizontalSpacing(12)
+        self.grid.setVerticalSpacing(5)
+
+    def clear(self):
+        for checkbox in self.boxes.values():
+            self.grid.removeWidget(checkbox)
+            checkbox.hide()
+            checkbox.deleteLater()
+        self.boxes.clear()
+
+    def add(self, label, value):
+        checkbox = QCheckBox(label)
+        checkbox.setChecked(True)
+        checkbox.toggled.connect(lambda _: self.changed.emit())
+        index = len(self.boxes)
+        self.boxes[value] = checkbox
+        self.grid.addWidget(checkbox, index // 4, index % 4)
+
+    def values(self):
+        return tuple(self.boxes)
+
+    def checked(self):
+        return tuple(value for value, box in self.boxes.items() if box.isChecked())
+
+    def set_checked(self, values):
+        previous = self.blockSignals(True)
+        try:
+            for value, box in self.boxes.items():
+                box.setChecked(value in values)
+        finally:
+            self.blockSignals(previous)
+
+
+def checked_values(list_widget):
+    if isinstance(list_widget, MonthGrid):
+        return list_widget.checked()
+    return tuple(list_widget.item(i).data(Qt.ItemDataRole.UserRole)
+                 for i in range(list_widget.count())
+                 if list_widget.item(i).checkState() == Qt.CheckState.Checked)
+
+
+def set_checks(list_widget, values):
+    if isinstance(list_widget, MonthGrid):
+        list_widget.set_checked(values)
+        return
+    previous = list_widget.blockSignals(True)
+    try:
+        for i in range(list_widget.count()):
+            item = list_widget.item(i)
+            item.setCheckState(Qt.CheckState.Checked if item.data(Qt.ItemDataRole.UserRole) in values
+                               else Qt.CheckState.Unchecked)
+    finally:
+        list_widget.blockSignals(previous)
+
+
+def add_checked(list_widget, label, value):
+    if isinstance(list_widget, MonthGrid):
+        list_widget.add(label, value)
+        return
+    item = QListWidgetItem(label)
+    item.setData(Qt.ItemDataRole.UserRole, value)
+    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+    item.setCheckState(Qt.CheckState.Checked)
+    list_widget.addItem(item)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Controlling Analyzer")
+        self.resize(1100, 800)
+        self.setMinimumSize(720, 600)
+        self.setAcceptDrops(True)
+        self.assessment = None
+        self.source = None
+        self.job = None
+        self.created = ()
+        root = QWidget()
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        title = QLabel("Controlling Analyzer")
+        title.setStyleSheet("font-size: 24px; font-weight: bold;")
+        outer.addWidget(title)
+        outer.addWidget(QLabel("Lokale Auswertung von Controlling-Exporten · CSV / XLSX"))
+
+        self.controls = QWidget()
+        controls_layout = QVBoxLayout(self.controls)
+        controls_layout.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self.controls, 1)
+
+        self.import_box = QGroupBox("1   Datenimport")
+        row = QHBoxLayout(self.import_box)
+        self.source_label = QLabel("Datei hierher ziehen oder auswählen")
+        self.source_label.setWordWrap(True)
+        self.source_label.setTextFormat(Qt.TextFormat.PlainText)
+        row.addWidget(self.source_label, 1)
+        row.addWidget(button("Datei auswählen …", self.choose_file))
+        controls_layout.addWidget(self.import_box)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        controls_layout.addWidget(splitter, 1)
+        self.quality_box = QGroupBox("2   Datenqualität")
+        qlayout = QVBoxLayout(self.quality_box)
+        self.quality_badge = QLabel("Noch keine Datei")
+        qlayout.addWidget(self.quality_badge, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.summary = QLabel("Importiere einen Export, um die Daten zu prüfen.")
+        self.summary.setWordWrap(True)
+        self.summary.setTextFormat(Qt.TextFormat.PlainText)
+        qlayout.addWidget(self.summary)
+        self.findings = QPlainTextEdit()
+        self.findings.setReadOnly(True)
+        self.findings.setPlaceholderText("Importbefunde erscheinen hier.")
+        qlayout.addWidget(self.findings, 1)
+        splitter.addWidget(self.quality_box)
+
+        self.config_box = QGroupBox("3   Bericht konfigurieren")
+        c = QVBoxLayout(self.config_box)
+        # The macOS native layout may compress scrollable lists below their
+        # minimum height. Reserve explicit spacing and allow panel scrolling.
+        c.setSpacing(5)
+        c.setContentsMargins(8, 8, 8, 8)
+        c.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        self.centers = QListWidget()
+        self.centers.setFixedHeight(64)
+        center_buttons = QHBoxLayout()
+        center_buttons.setSpacing(8)
+        center_buttons.addWidget(QLabel("Kostenstellen"))
+        center_buttons.addStretch(1)
+        self.center_all = button("Alle", lambda: self.check_all(self.centers, True))
+        self.center_none = button("Keine", lambda: self.check_all(self.centers, False))
+        center_buttons.addWidget(self.center_all)
+        center_buttons.addWidget(self.center_none)
+        dhzc_group = button("WDINTO", self.select_dhzc)
+        dhzc_group.setToolTip("W1i / WD1i / WD2i auswählen")
+        center_buttons.addWidget(dhzc_group)
+        c.addLayout(center_buttons)
+        c.addWidget(self.centers)
+        years = QHBoxLayout()
+        years.setSpacing(8)
+        years.addWidget(QLabel("Berichtsjahr"))
+        self.year = QComboBox()
+        years.addWidget(self.year, 1)
+        c.addLayout(years)
+        self.months = MonthGrid()
+        month_buttons = QHBoxLayout()
+        month_buttons.setSpacing(8)
+        month_label = QLabel("Berichtsmonate")
+        month_label.setToolTip("Nur im Export vorhandene Monate")
+        month_buttons.addWidget(month_label)
+        month_buttons.addStretch(1)
+        self.month_all = button("Alle Monate", lambda: self.check_all(self.months, True))
+        self.month_none = button("Keine", lambda: self.check_all(self.months, False))
+        month_buttons.addWidget(self.month_all)
+        month_buttons.addWidget(self.month_none)
+        c.addLayout(month_buttons)
+        c.addWidget(self.months)
+        self.profile = QComboBox()
+        for label, value in (("Management", "management"), ("Standard", "standard"), ("Detail", "detail")):
+            self.profile.addItem(label, value)
+        self.design = QComboBox()
+        for label, value in (("Neutral", "neutral"), ("DHZC", "dhzc")):
+            self.design.addItem(label, value)
+        c.addStretch(1)
+        self.config_scroll = QScrollArea()
+        self.config_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.config_scroll.setWidgetResizable(True)
+        self.config_scroll.setWidget(self.config_box)
+        splitter.addWidget(self.config_scroll)
+        splitter.setSizes([460, 620])
+
+        self.export_box = QGroupBox("4   Ausgabe konfigurieren und Bericht erstellen")
+        e = QGridLayout(self.export_box)
+        self.pdf = QCheckBox("PDF")
+        self.pptx = QCheckBox("PowerPoint (editierbar)")
+        self.pdf.setChecked(True)
+        self.pptx.setChecked(True)
+        formats = QHBoxLayout()
+        formats.addWidget(self.pdf)
+        formats.addWidget(self.pptx)
+        formats.addStretch()
+        formats.addWidget(QLabel("Profil"))
+        formats.addWidget(self.profile, 1)
+        formats.addWidget(QLabel("Design"))
+        formats.addWidget(self.design, 1)
+        e.addLayout(formats, 0, 0, 1, 3)
+        e.addWidget(QLabel("Ausgabeordner"), 1, 0)
+        self.folder = QLineEdit()
+        self.folder.setPlaceholderText("Vorhandenen Ordner wählen")
+        e.addWidget(self.folder, 1, 1)
+        e.addWidget(button("Auswählen …", self.choose_folder), 1, 2)
+        e.addWidget(QLabel("Dateiname"), 2, 0)
+        self.name = QLineEdit("Controlling_Bericht")
+        e.addWidget(self.name, 2, 1)
+        self.export_button = button("Bericht erstellen", self.start_export)
+        self.export_button.setDefault(True)
+        e.addWidget(self.export_button, 2, 2)
+        controls_layout.addWidget(self.export_box)
+
+        self.status = QLabel("Bereit")
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
+        outer.addWidget(self.status)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.hide()
+        outer.addWidget(self.progress)
+        results = QHBoxLayout()
+        self.open_pdf = button("PDF öffnen", lambda: self.open_result(".pdf"))
+        self.open_pptx = button("PowerPoint öffnen", lambda: self.open_result(".pptx"))
+        results.addWidget(self.open_pdf)
+        results.addWidget(self.open_pptx)
+        results.addStretch()
+        outer.addLayout(results)
+        self.centers.itemChanged.connect(self.update_enabled)
+        self.months.changed.connect(self.update_enabled)
+        self.year.currentIndexChanged.connect(self.update_months)
+        self.profile.currentIndexChanged.connect(self.update_hint)
+        self.pdf.toggled.connect(self.update_enabled)
+        self.pptx.toggled.connect(self.update_enabled)
+        self.folder.textChanged.connect(self.update_enabled)
+        self.name.textChanged.connect(self.update_enabled)
+        self.update_hint()
+        self.update_enabled()
+
+    def update_hint(self):
+        self.profile.setToolTip({
+            "management": "Kompakter Überblick: wesentliche Kosten und Top-Positionen.",
+            "standard": "Ausführlicher Bericht nach Kostenarten und Stationen.",
+            "detail": "Alle Einzeltrends; kann mehrere hundert Seiten umfassen.",
+        }[self.profile.currentData()])
+
+    def update_enabled(self, *args):
+        ready = bool(self.assessment and self.assessment.result is not None
+                     and self.assessment.quality.can_generate_report)
+        busy = self.job is not None
+        self.controls.setEnabled(not busy)
+        self.config_box.setEnabled(ready and not busy)
+        self.export_box.setEnabled(ready and not busy)
+        self.export_button.setEnabled(ready and not busy and bool(checked_values(self.centers))
+            and bool(checked_values(self.months)) and self.year.currentData() is not None
+            and (self.pdf.isChecked() or self.pptx.isChecked())
+            and bool(self.folder.text().strip()) and bool(self.name.text().strip()))
+        self.open_pdf.setEnabled(not busy and any(p.suffix == ".pdf" for p in self.created))
+        self.open_pptx.setEnabled(not busy and any(p.suffix == ".pptx" for p in self.created))
+
+    def check_all(self, widget, check):
+        values = set(widget.values()) if isinstance(widget, MonthGrid) else {
+            widget.item(i).data(Qt.ItemDataRole.UserRole) for i in range(widget.count())}
+        set_checks(widget, values if check else set())
+        self.update_enabled()
+
+    def choose_file(self):
+        filename, _ = QFileDialog.getOpenFileName(self, "Controlling-Export wählen", "",
+                                                 "Controlling-Export (*.csv *.xlsx)")
+        if filename:
+            self.start_import(Path(filename))
+
+    def dragEnterEvent(self, event):
+        if self.job is None and event.mimeData().hasUrls():
+            urls = event.mimeData().urls()
+            if len(urls) == 1 and urls[0].isLocalFile() and Path(urls[0].toLocalFile()).suffix.lower() in {".csv", ".xlsx"}:
+                event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        if self.job is None and event.mimeData().hasUrls():
+            urls = event.mimeData().urls()
+            if len(urls) == 1 and urls[0].isLocalFile():
+                self.start_import(Path(urls[0].toLocalFile()))
+                event.acceptProposedAction()
+
+    def run_job(self, action, on_done, status):
+        self.job = Job(action, self)
+        self.job.progress.connect(self.status.setText)
+        self.job.finished.connect(self.job_finished)
+        self.on_done = on_done
+        self.status.setText(status)
+        self.progress.show()
+        self.update_enabled()
+        self.job.start()
+
+    def job_finished(self):
+        job = self.job
+        self.job = None
+        self.progress.hide()
+        self.update_enabled()
+        job.deleteLater()
+        if job.error:
+            self.status.setText("Vorgang fehlgeschlagen: " + job.error)
+            QMessageBox.warning(self, "Vorgang fehlgeschlagen", job.error)
+        else:
+            self.on_done(job.value)
+
+    def start_import(self, path, *, year=None, sheet=None):
+        if self.job is not None:
+            return
+        self.source = Path(path)
+        self.source_label.setText(self.source.name)
+        self.source_label.setToolTip(str(self.source))
+        self.assessment = None
+        self.created = ()
+        self.centers.clear()
+        self.resize_station_list()
+        self.year.clear()
+        self.months.clear()
+        self.quality_badge.setText("Import läuft …")
+        self.quality_badge.setStyleSheet("")
+        self.summary.clear()
+        self.findings.clear()
+        self.run_job(lambda progress: load_source(path, year=year, sheet=sheet),
+                     lambda response: self.import_done(response, year, sheet), "Datei wird eingelesen und geprüft …")
+
+    def import_done(self, response, year, sheet):
+        self.assessment = response.assessment
+        quality = self.assessment.quality
+        colors = {"GRÜN": ("#125631", "#C9F0D8"), "GELB": ("#704A00", "#FFE6A3"),
+                  "ROT": ("#8B1E26", "#FFD2D6")}
+        foreground, background = colors[quality.status]
+        self.quality_badge.setText("●  " + quality.status)
+        self.quality_badge.setStyleSheet(
+            f"font-size: 20px; font-weight: bold; color: {foreground}; "
+            f"background-color: {background}; border-radius: 6px; padding: 4px 10px;")
+        self.findings.setPlainText("\n\n".join(
+            f"[{f.severity}] {f.message}" + (f" ({f.count})" if f.count is not None else "")
+            + ("\n" + "\n".join(f.details) if f.details else "") for f in quality.findings))
+        result = self.assessment.result
+        if result is None:
+            self.summary.setText("Import nicht möglich. Die Befunde zeigen den Grund.")
+            self.status.setText("Import gesperrt.")
+            self.update_enabled()
+            if response.sheets and sheet is None:
+                choice, ok = QInputDialog.getItem(self, "Tabellenblatt auswählen",
+                    "Welches Tabellenblatt enthält die Controlling-Daten?", list(response.sheets), 0, False)
+                if ok:
+                    self.start_import(self.source, year=year, sheet=choice)
+            elif year is None and any("Jahresangabe fehlt" in f.message for f in quality.findings):
+                from datetime import date
+                chosen, ok = QInputDialog.getInt(self, "Importjahr fehlt",
+                    "Zu welchem Jahr gehören die Monatsspalten ohne Jahresangabe?",
+                    date.today().year, 1900, 2199)
+                if ok:
+                    self.start_import(self.source, year=chosen, sheet=sheet)
+            return
+        row_count = f"{result.source_rows:,}".replace(",", ".")
+        self.summary.setText(f"{row_count} Datenzeilen  ·  {len(result.source_cost_centers)} Kostenstellen\n"
+            f"{len(result.source_cost_types)} Kostenarten  ·  {len(result.periods)} Monate"
+            + (f"\nZeitraum: {result.periods[0]} bis {result.periods[-1]}" if result.periods else "")
+            + (f"\nTabellenblatt: {result.source_sheet}" if result.source_sheet else ""))
+        self.findings.appendPlainText("\nErkannte Kostenarten:\n" + "\n".join(result.source_cost_types))
+        self.findings.moveCursor(QTextCursor.MoveOperation.Start)
+        self.centers.blockSignals(True)
+        for label in result.source_cost_centers:
+            add_checked(self.centers, label, label)
+        self.centers.blockSignals(False)
+        self.resize_station_list()
+        years = sorted({p.year for p in result.periods}, reverse=True)
+        self.year.blockSignals(True)
+        if len(years) > 1:
+            self.year.addItem("Jahr auswählen …", None)
+        for y in years:
+            self.year.addItem(str(y), y)
+        self.year.setCurrentIndex(0)
+        self.year.blockSignals(False)
+        self.update_months()
+        if not self.folder.text():
+            self.folder.setText(str(self.source.parent))
+        self.status.setText({"GRÜN": "Import abgeschlossen. Bericht konfigurieren.",
+                             "GELB": "Import mit Warnungen. Bitte Befunde prüfen; Export möglich.",
+                             "ROT": "Kritische Datenfehler. Export gesperrt."}[quality.status])
+        self.update_enabled()
+
+    def resize_station_list(self):
+        # Fit up to six complete station rows; larger sets remain scrollable.
+        rows = min(self.centers.count(), 6)
+        if rows:
+            row_height = max(self.centers.sizeHintForRow(i) for i in range(rows))
+            height = rows * row_height + 2 * self.centers.frameWidth() + 8
+        else:
+            height = 64
+        self.centers.setFixedHeight(max(64, height))
+
+    def update_months(self, *args):
+        self.months.blockSignals(True)
+        self.months.clear()
+        if self.assessment and self.assessment.result:
+            for period in self.assessment.result.periods:
+                if period.year == self.year.currentData():
+                    add_checked(self.months, MONTH_NAMES[period.month - 1], period)
+        self.months.blockSignals(False)
+        self.update_enabled()
+
+    def select_dhzc(self):
+        if not self.assessment or not self.assessment.result:
+            return
+        selection = resolve_station_selection(self.assessment.result.source_cost_centers, DHZC_DEFAULT_REPORT_STATIONS)
+        if selection.missing or selection.ambiguous:
+            QMessageBox.warning(self, "DHZC-Auswahl nicht eindeutig",
+                "Auswahl unverändert.\nFehlend: " + (", ".join(selection.missing) or "–")
+                + "\nMehrdeutig: " + (", ".join(selection.ambiguous) or "–"))
+            return
+        set_checks(self.centers, set(selection.selected))
+        self.update_enabled()
+
+    def choose_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Ausgabeordner wählen", self.folder.text())
+        if folder:
+            self.folder.setText(folder)
+
+    def start_export(self):
+        if not self.export_button.isEnabled() or self.job is not None:
+            return
+        formats = tuple(fmt for fmt, box in (("pdf", self.pdf), ("pptx", self.pptx)) if box.isChecked())
+        try:
+            paths = output_paths(self.folder.text(), self.name.text(), formats)
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, "Ausgabepfad prüfen", str(exc))
+            return
+        config = ReportConfig(checked_values(self.centers), self.year.currentData(), checked_values(self.months))
+        result = self.assessment.result
+        profile, design = self.profile.currentData(), self.design.currentData()
+        self.created = ()
+        self.run_job(lambda progress: create_reports(result, config, paths, profile=profile,
+            design=design, progress=progress), self.export_done, "Bericht wird vorbereitet …")
+
+    def export_done(self, response):
+        self.created = response.created
+        self.status.setText(f"{len(response.created)} Datei(en) erstellt."
+            + (" Fehler: " + "; ".join(response.errors) if response.errors else ""))
+        self.update_enabled()
+        if response.errors:
+            QMessageBox.warning(self, "Export nicht vollständig", "\n".join(response.errors)
+                + ("\nErfolgreich erstellte Dateien können geöffnet werden." if response.created else ""))
+
+    def open_result(self, suffix):
+        for path in self.created:
+            if path.suffix == suffix:
+                if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve()))):
+                    QMessageBox.warning(self, "Datei öffnen", f"Bitte Datei manuell öffnen: {path}")
+                return
+
+    def closeEvent(self, event):
+        if self.job is not None:
+            QMessageBox.information(self, "Vorgang läuft", "Bitte warte, bis der laufende Import oder Export beendet ist.")
+            event.ignore()
+        else:
+            event.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    window = MainWindow()
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

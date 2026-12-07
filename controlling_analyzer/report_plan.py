@@ -56,9 +56,48 @@ def _chunks(lines, size):
     return [lines[i:i + size] for i in range(0, len(lines), size)]
 
 
+def _balanced_chunks(values, max_size):
+    """Partition a comparison without leaving a one-series remainder."""
+    if not values:
+        return []
+    count = (len(values) + max_size - 1) // max_size
+    small, extra = divmod(len(values), count)
+    batches, offset = [], 0
+    for i in range(count):
+        size = small + int(i < extra)
+        batches.append(values[offset:offset + size])
+        offset += size
+    return batches
+
+
 def _text_pages(title, scope, lines, *, metric="", note=""):
-    wrapped = tuple(part for line in lines for part in (wrap(line, 88) or [""]))
-    chunks = _chunks(wrapped, 11 if not metric else 8) or [()]
+    # Both renderers have 25 pt line spacing. Ten metric lines or thirteen
+    # normal lines fit above the footer/note in the neutral and branded designs.
+    # Preserve complete wrapped statements and avoid nearly empty last pages.
+    capacity = 10 if metric else 13
+    groups = [tuple(wrap(line, 88) or [""]) for line in lines]
+    pages, current, used = [], [], 0
+    for group in groups:
+        if used and used + len(group) > capacity:
+            pages.append(current)
+            current, used, capacity = [], 0, 13
+        # Exceptional very long source labels can span more than one page.
+        while len(group) > capacity:
+            pages.append([group[:capacity]])
+            group, capacity = group[capacity:], 13
+        current.append(group)
+        used += len(group)
+    if current or not pages:
+        pages.append(current)
+    if len(pages) > 1:
+        previous, last = pages[-2], pages[-1]
+        while sum(map(len, last)) < 3 and previous:
+            moved = previous[-1]
+            remaining = sum(map(len, previous)) - len(moved)
+            if remaining < 4 or sum(map(len, last)) + len(moved) > 13:
+                break
+            last.insert(0, previous.pop())
+    chunks = [tuple(part for group in page for part in group) for page in pages]
     return [Page(title if idx == 0 else title + " (Fortsetzung)", scope,
                  lines=chunk, metric=metric if idx == 0 else "", note=note)
             for idx, chunk in enumerate(chunks)]
@@ -116,9 +155,26 @@ def build_report_pages(report: StandardReport, profile="detail"):
     items = group.top(10)
     bar("Top 10 über alle Kostenarten", scope, [i.label for i in items], [i.total_cents for i in items], ranks=True)
     if profile == "management":
-        for batch in _chunks(report.stations, 5):
-            line("Stationskosten im Vergleich", scope, [compact(s.cost_centers[0], 38) for s in batch],
-                 [s.monthly_cents for s in batch])
+        batches = _balanced_chunks(report.stations, 5)
+        for idx, batch in enumerate(batches, 1):
+            names = tuple(s.cost_centers[0] for s in batch)
+            if len(batch) == 1:
+                # With no legend the full station identity must be on the page.
+                title, context = "Stationskosten im Monatsverlauf", names[0]
+            else:
+                title = "Stationskosten im Vergleich"
+                context = scope
+                if len(batches) > 1:
+                    title += f" ({idx}/{len(batches)})"
+                    context += f" | Teil {idx} von {len(batches)}"
+            clipped = any(len(name) > 38 for name in names) and len(batch) > 1
+            labels = tuple(f"{i + 1}. {compact(name, 34)}" if clipped else compact(name, 38)
+                           for i, name in enumerate(names))
+            line(title, context, labels, [s.monthly_cents for s in batch],
+                 "Vollständige Stationsbezeichnungen auf der Folgeseite." if clipped else "")
+            if clipped:
+                pages.extend(_text_pages("Stationsbezeichnungen zum Diagramm", context,
+                                         [f"{i + 1}. {name}" for i, name in enumerate(names)]))
         for station in report.stations:
             items = station.top(5)
             bar("Top 5 Kostentreiber je Station", station.cost_centers[0], [i.label for i in items],
