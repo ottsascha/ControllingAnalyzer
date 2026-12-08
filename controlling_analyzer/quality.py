@@ -64,7 +64,7 @@ ISSUE_RULES = {
     "missing_optional_columns": (Severity.INFO, "Nicht vorhandene optionale Metadatenspalten."),
     "rows_with_empty_optional_values": (Severity.INFO, "Datenzeilen mit leeren optionalen Metadaten."),
     "blank_lines": (Severity.INFO, "Vollständig leere Zeilen ohne Buchung."),
-    "skipped_summary_rows": (Severity.INFO, "Ergebnis- und Summenzeilen des XLSX-Rohexports übersprungen."),
+    "skipped_summary_rows": (Severity.INFO, "Ergebnis- und Summenzeilen des SAP-Rohexports übersprungen."),
     "ignored_worksheets": (Severity.INFO, "Andere XLSX-Tabellenblätter nicht importiert."),
 }
 

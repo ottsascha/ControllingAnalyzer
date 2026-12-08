@@ -1,12 +1,17 @@
 import re
+from collections import deque
 from datetime import date, datetime, time
 from decimal import Decimal
+from itertools import chain
 from pathlib import Path
 from zipfile import BadZipFile
 from xml.etree.ElementTree import ParseError
 
 from ..models import ImportResult
 from ..validation import ImportValidationError
+from .sap_compact import (
+    COMPACT_SUM_COLUMNS, compact_header, compact_rows, is_compact_header, sap_summary_column,
+)
 from .tabular import REQUIRED, METADATA, month_label_parts, read_table
 
 
@@ -14,7 +19,6 @@ _SAP_METADATA = (
     "Kostenart_1", "Kostenstelle", "Kostenstellen-ID", "Kostenart_2",
     "Kostenart", "CO-Belegzeilentext", "CO-Belegnummer",
 )
-_SAP_SUM_MARKERS = {"ergebnis", "gesamtergebnis", "summe", "zwischensumme", "gesamtsumme"}
 
 
 def _header_value(cell):
@@ -100,36 +104,36 @@ def _sap_header(cells, period_cells, row):
 def _headers(ws):
     # Do not rely on possibly incorrect worksheet dimension metadata.
     ws.reset_dimensions()
-    previous = ()
+    previous = deque(maxlen=3)
     for row_number, cells in enumerate(ws.iter_rows(), 1):
         labels = {c.value.strip() for c in cells
                   if isinstance(c.value, str) and c.data_type != "f"}
         if REQUIRED.issubset(labels) and any(_is_month_header(c) for c in cells):
-            yield row_number, cells, None
-        elif _is_sap_header(cells, previous):
-            yield row_number, cells, previous
-        previous = cells
+            yield row_number, cells, None, "standard"
+        elif previous and _is_sap_header(cells, previous[-1]):
+            yield row_number, cells, previous[-1], "sap"
+        elif cells and _text(cells[0]) in {"Kostenstelle der Charité", "Kostenstelle"}:
+            column_labels = [_text(c) for c in cells]
+            previous_labels = tuple(tuple(_text(c) for c in row) for row in previous)
+            if is_compact_header(column_labels, previous_labels):
+                yield row_number, cells, tuple(previous), "compact"
+        previous.append(cells)
 
 
-def _is_sap_summary(cells):
-    metadata = cells[:len(_SAP_METADATA)]
-    for index in (0, 1, 3, 5, 6):
-        if index < len(metadata) and _text(metadata[index]).casefold() in _SAP_SUM_MARKERS:
-            if all(cell.value is None or cell.value == "" for cell in metadata[index + 1:]):
-                return True
-    return False
-
-
-def _rows(ws, header_row, header, *, sap=False):
-    yield header
+def _rows(ws, header_row, header, *, layout):
     width = len(header)
     for row_number, cells in enumerate(
         ws.iter_rows(min_row=header_row + 1), header_row + 1
     ):
         if any(c.value is not None for c in cells[width:]):
             raise ImportValidationError(f"Zeile {row_number}: Daten außerhalb der Kopfzeile.")
-        if sap and _is_sap_summary(cells):
+        if layout == "sap" and sap_summary_column(
+                [c.value for c in cells[:len(_SAP_METADATA)]], (0, 1, 3, 5, 6)) is not None:
             yield None
+            continue
+        if layout == "compact" and sap_summary_column(
+                [c.value for c in cells[:6]], COMPACT_SUM_COLUMNS) is not None:
+            yield [_text(c) for c in cells[:6]] + [""] * (width - 6)
             continue
         values = [
             _cell_value(c, metadata=header[i] in METADATA,
@@ -159,29 +163,41 @@ def import_xlsx(path: str | Path, *, year: int | None = None,
             if not sheets:
                 raise ImportValidationError("Gewähltes Tabellenblatt fehlt.")
         for ws in sheets:
-            for row, cells, period_cells in _headers(ws):
-                candidates.append((ws, row, cells, period_cells))
+            for row, cells, period_cells, layout in _headers(ws):
+                candidates.append((ws, row, cells, period_cells, layout))
         if not candidates:
             raise ImportValidationError(
                 "Keine XLSX-Kopfzeile gefunden. Erwartet werden Kostenstelle, Kostenart, "
                 "CO-Belegzeilentext und mindestens eine gültige Monatsspalte."
             )
         if len(candidates) != 1:
-            locations = "\n".join(f"„{ws.title}“, Zeile {row}" for ws, row, _, _ in candidates)
-            if len({ws.title for ws, _, _, _ in candidates}) > 1:
+            locations = "\n".join(f"„{ws.title}“, Zeile {row}" for ws, row, *_ in candidates)
+            if len({ws.title for ws, *_ in candidates}) > 1:
                 hint = "Tabellenblatt eindeutig auswählen."
             else:
                 hint = "Das Tabellenblatt muss genau einen Tabellenkopf enthalten."
             raise ImportValidationError(f"Mehrere mögliche XLSX-Kopfzeilen gefunden. {hint}\n{locations}")
-        ws, header_row, cells, period_cells = candidates[0]
-        if period_cells is None:
+        ws, header_row, cells, period_cells, layout = candidates[0]
+        if layout == "standard":
             header = [_header_value(c) for c in cells]
             while header and not header[-1]:
                 header.pop()
-        else:
+        elif layout == "sap":
             header = _sap_header(cells, period_cells, header_row)
+        else:
+            periods, years, months = period_cells
+            header = compact_header(
+                [_header_value(c) for c in cells],
+                ([_header_value(c) for c in periods],
+                 [_cell_value(c, metadata=True, row=header_row - 2, column=i).strip()
+                  for i, c in enumerate(years, 1)],
+                 [_cell_value(c, metadata=True, row=header_row - 1, column=i).strip()
+                  for i, c in enumerate(months, 1)]),
+                header_row,
+            )
+        rows = _rows(ws, header_row, header, layout=layout)
         result = read_table(
-            _rows(ws, header_row, header, sap=period_cells is not None),
+            compact_rows(rows, header, header_row) if layout == "compact" else chain((header,), rows),
             year=year, column_years=column_years, header_row=header_row,
         )
         result.source_sheet = ws.title
