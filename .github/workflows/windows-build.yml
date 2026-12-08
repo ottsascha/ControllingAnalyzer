@@ -1,0 +1,53 @@
+name: Windows x64 bauen
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: '1'
+    steps:
+      - name: Quellcode auschecken
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Anwendungscode von 5245fea verifizieren
+        shell: bash
+        run: |
+          set -e
+          base=$(git rev-parse --verify '5245fea^{commit}')
+          git merge-base --is-ancestor "$base" HEAD
+          git diff --exit-code "$base" HEAD -- controlling_analyzer/ tests/
+          printf 'Anwendungsquellstand: %s\n' "$base"
+
+      - name: Python 3.12 x64 bereitstellen
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+
+      - name: Abhängigkeiten installieren
+        run: python -m pip install -r requirements-windows.txt
+
+      - name: Tests ausführen
+        run: python -m pytest -q
+
+      - name: Portable App bauen und testen
+        run: python desktop_build/build_desktop.py
+
+      - name: Portable App zum Download bereitstellen
+        uses: actions/upload-artifact@v6
+        with:
+          name: ControllingAnalyzer-Windows-x64-5245fea
+          path: 'dist/windows-x64/Controlling Analyzer/'
+          if-no-files-found: error
+          retention-days: 7

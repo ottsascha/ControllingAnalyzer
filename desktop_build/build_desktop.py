@@ -5,6 +5,7 @@ import platform
 from pathlib import Path
 import subprocess
 import sys
+import sysconfig
 
 from PIL import Image, ImageDraw
 
@@ -33,9 +34,14 @@ def main():
         parser.error("Der Zusatz darf nur Buchstaben, Zahlen, - und _ enthalten.")
     system = sys.platform
     arch = platform.machine()
-    if system not in ("darwin", "linux"):
-        parser.error("Dieses Buildskript unterstützt zunächst macOS und Linux-Testbuilds.")
-    os_name = "macos" if system == "darwin" else "linux"
+    if system == "win32":
+        if sysconfig.get_platform() != "win-amd64":
+            parser.error("Der Windows-Build benötigt eine x64-Python-Installation.")
+        os_name, arch = "windows", "x64"
+    elif system in ("darwin", "linux"):
+        os_name = "macos" if system == "darwin" else "linux"
+    else:
+        parser.error("Dieses Buildskript unterstützt Windows x64, macOS und Linux.")
     target = f"{os_name}-{arch}" + (f"-{args.tag}" if args.tag else "")
     dist = ROOT / "dist" / target
     work = ROOT / "build" / target
@@ -43,7 +49,8 @@ def main():
         parser.error(f"Buildordner existiert schon. Für einen neuen Build --tag v2 angeben: {dist}")
     work.mkdir(parents=True)
     dist.mkdir(parents=True)
-    icon = work / ("ControllingAnalyzer.icns" if system == "darwin" else "ControllingAnalyzer.png")
+    icon_suffix = {"darwin": "icns", "win32": "ico"}.get(system, "png")
+    icon = work / f"ControllingAnalyzer.{icon_suffix}"
     create_icon(icon)
     asset_path = ROOT / "controlling_analyzer" / "assets" / "dhzc"
     for name in ("cover.png", "body.png", "template.pptx"):
@@ -64,6 +71,8 @@ def main():
         command.extend(["--windowed", "--icon", str(icon),
                         "--osx-bundle-identifier", "de.controllinganalyzer.desktop",
                         "--target-arch", arch])
+    elif system == "win32":
+        command.extend(["--windowed", "--icon", str(icon)])
     command.append(str(ROOT / "desktop_build" / "desktop_entry.py"))
     print(f"Erstelle {NAME} für {target} …", flush=True)
     subprocess.run(command, cwd=ROOT, check=True)
@@ -72,10 +81,17 @@ def main():
         executable = app_path / "Contents" / "MacOS" / NAME
     else:
         app_path = dist / NAME
-        executable = app_path / NAME
+        executable = app_path / (f"{NAME}.exe" if system == "win32" else NAME)
     print("Paket-Selbsttest läuft …", flush=True)
-    env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
-    subprocess.run([str(executable), "--self-test"], cwd=work, env=env, check=True)
+    test_log = work / "self-test.txt"
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen",
+               CONTROLLING_ANALYZER_SELFTEST_LOG=str(test_log))
+    result = subprocess.run([str(executable), "--self-test"], cwd=work, env=env, timeout=180)
+    if test_log.is_file():
+        print(test_log.read_text(encoding="utf-8").strip(), flush=True)
+    result.check_returncode()
+    if not test_log.is_file():
+        raise RuntimeError("Das Startprogramm hat kein Selbsttest-Protokoll geschrieben.")
     print(f"BUILD UND SELBSTTEST ERFOLGREICH\n{app_path}", flush=True)
 
 
