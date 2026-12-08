@@ -2,6 +2,11 @@ name: Windows x64 bauen
 
 on:
   workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Vollständiger Git-Commit des geprüften macOS-Builds
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -18,16 +23,19 @@ jobs:
         uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: 0
 
-      - name: Anwendungscode von 5245fea verifizieren
+      - name: Gemeinsamen Quellstand verifizieren
         shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
-          set -e
-          base=$(git rev-parse --verify '5245fea^{commit}')
-          git merge-base --is-ancestor "$base" HEAD
-          git diff --exit-code "$base" HEAD -- controlling_analyzer/ tests/
-          printf 'Anwendungsquellstand: %s\n' "$base"
+          set -eu
+          actual=$(git rev-parse HEAD)
+          if [[ "$SOURCE_SHA" != "$actual" ]]; then
+            printf 'Erwarteter Quellstand: %s\nAusgecheckter Quellstand: %s\n' "$SOURCE_SHA" "$actual" >&2
+            exit 1
+          fi
+          printf 'Geprüfter Quellstand: %s\n' "$actual"
 
       - name: Python 3.12 x64 bereitstellen
         uses: actions/setup-python@v6
@@ -47,7 +55,17 @@ jobs:
       - name: Portable App zum Download bereitstellen
         uses: actions/upload-artifact@v6
         with:
-          name: ControllingAnalyzer-Windows-x64-5245fea
+          name: ControllingAnalyzer-Windows-x64-${{ github.sha }}
           path: 'dist/windows-x64/Controlling Analyzer/'
           if-no-files-found: error
           retention-days: 7
+
+      - name: Build-Ergebnis protokollieren
+        shell: bash
+        run: |
+          {
+            printf '### Windows x64\n\n'
+            printf -- '- Quellcommit: `%s`\n' "$GITHUB_SHA"
+            printf -- '- ZIP: `ControllingAnalyzer-Windows-x64-%s.zip`\n' "$GITHUB_SHA"
+            printf -- '- Automatisierte Tests und Paket-Selbsttest bestanden.\n'
+          } >> "$GITHUB_STEP_SUMMARY"

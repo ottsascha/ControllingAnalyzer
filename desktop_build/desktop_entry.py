@@ -75,6 +75,85 @@ def build_self_test():
                         name.startswith("ppt/charts/chart") and name.endswith(".xml")
                         for name in archive.namelist()):
                     raise RuntimeError("PPTX-Selbsttest fehlgeschlagen.")
+        build_article_self_test(folder, config, expected)
+
+
+def build_article_self_test(folder, config, expected_totals):
+    """Exercise the SAP V2 import and the article dialog in the frozen app."""
+    import csv
+
+    from openpyxl import Workbook, load_workbook
+    from pptx import Presentation
+    from PySide6.QtCore import Qt
+    from controlling_analyzer.gui import ARTICLE_EXPORT_FORMATS, ArticleAnalysisDialog
+    from controlling_analyzer.gui_workflow import load_source
+
+    header = [
+        ["", "", "", "", "", "Measures", "Betrag", ""],
+        ["", "", "", "", "", "KalJahr/Monat", "01.2025", "02.2025"],
+        ["", "", "", "", "", "Kalenderjahr", "2025", "2025"],
+        ["", "", "", "", "", "Kalendermonat", "JAN", "FEB"],
+        ["Kostenstelle der Charité", "", "Kostenart", "", "CO-Belegzeilentext",
+         "CO-Belegnummer", "EUR", "EUR"],
+    ]
+    rows = [
+        ["Station A", "00001", "0101", "Material", "001 / Testprodukt", "00011", "100,25", ""],
+        ["", "", "", "", "", "00012", "", "200,75"],
+        ["Station B", "00002", "0101", "Material", "001 / Testprodukt", "00013", "50,00", "-1,00"],
+        ["Totals", "", "", "", "", "", "150,25", "199,75"],
+    ]
+    source_csv = folder / "sap-v2.csv"
+    with source_csv.open("w", newline="", encoding="utf-8-sig") as stream:
+        csv.writer(stream).writerows(header + rows)
+    source_xlsx = folder / "sap-v2.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "CO-Einzelposten V2.0"
+    sheet.append(["Synthetische Exportinformation"])
+    for row in header:
+        sheet.append([value or None for value in row])
+    for row in rows:
+        sheet.append([value or None for value in row[:6]]
+                     + [float(value.replace(",", ".")) if value else None for value in row[6:]])
+    workbook.save(source_xlsx)
+    workbook.close()
+    for source in (source_csv, source_xlsx):
+        assessment = load_source(source).assessment
+        assessment.quality.require_valid()
+        if (assessment.result.source_station_period_totals != expected_totals
+                or assessment.result.issues.get("skipped_summary_rows") != 1):
+            raise RuntimeError(f"SAP-V2-Selbsttest: falsche Buchungssummen in {source.name}.")
+
+    dialog = ArticleAnalysisDialog(assessment.result, config)
+    dialog.show()
+    dialog.query.setText("001")
+    dialog.search_button.click()
+    if dialog.hits.count() != 1:
+        raise RuntimeError("Artikel-Selbsttest: falsche Trefferzahl.")
+    hit = dialog.hits.item(0)
+    hit.setCheckState(Qt.CheckState.Checked)
+    dialog.calculate_button.click()
+    if (dialog.costs is None or dialog.costs.total_cents != 35000
+            or [month.amount_cents for month in dialog.costs.months] != [15025, 19975]):
+        raise RuntimeError("Artikel-Selbsttest: falsche Monatskosten.")
+    labels = {tuple(hit.data(Qt.ItemDataRole.UserRole)): hit.text()}
+    for suffix, (_, exporter) in ARTICLE_EXPORT_FORMATS.items():
+        exporter(dialog.costs, folder / f"artikel{suffix}", article_labels=labels)
+    dialog.back_button.click()
+    if dialog.isVisible():
+        raise RuntimeError("Artikel-Selbsttest: Zurück schließt den Dialog nicht.")
+
+    workbook = load_workbook(folder / "artikel.xlsx", read_only=True)
+    try:
+        if workbook["Monatskosten"]["B4"].value != 350:
+            raise RuntimeError("Artikel-Selbsttest: falsche Excel-Summe.")
+    finally:
+        workbook.close()
+    if not (folder / "artikel.pdf").read_bytes().startswith(b"%PDF"):
+        raise RuntimeError("Artikel-Selbsttest: ungültiges PDF.")
+    presentation = Presentation(folder / "artikel.pptx")
+    if not any(shape.has_table for slide in presentation.slides for shape in slide.shapes):
+        raise RuntimeError("Artikel-Selbsttest: editierbare PowerPoint-Tabelle fehlt.")
 
 
 def run_self_test():
@@ -83,7 +162,10 @@ def run_self_test():
     log_path = os.environ.get("CONTROLLING_ANALYZER_SELFTEST_LOG")
     try:
         build_self_test()
-        message = "SELF-TEST OK: GUI, CSV/SAP-Rohexport, PDF und PPTX (Management und individuell)."
+        message = (
+            "SELF-TEST OK: GUI, CSV/SAP-Rohexport, SAP V2 (CSV/XLSX), "
+            "Artikelauswertung (XLSX/PDF/PPTX), Management und individueller Bericht."
+        )
         status = 0
     except Exception:
         message = traceback.format_exc()

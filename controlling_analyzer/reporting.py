@@ -1,15 +1,21 @@
-"""Generate local PDF and fully editable PowerPoint standard reports."""
+"""Generate local reports and article cost workbooks."""
+from decimal import Decimal
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from textwrap import wrap
 from io import BytesIO
 
-from .report_plan import build_report_pages, period_label, NAVY, MUTED, COLORS, SOURCE, PROFILE_NAMES
+from .report_plan import (
+    build_article_pages, build_report_pages, period_label, NAVY, MUTED, COLORS, SOURCE,
+    PROFILE_NAMES, article_month_status, article_total_label,
+)
 
 W, H = 960, 540  # points; 13 1/3 by 7 1/2 inches
 DHZC_ASSETS = Path(__file__).parent / "assets" / "dhzc"
 DESIGNS = ("neutral", "dhzc")
 DHZC_NAVY = "#002552"
+TABLE_COLUMN_FRACTIONS = (0.42, 0.24, 0.34)
+TABLE_ROW_HEIGHT = 23
 
 
 def _design(design):
@@ -48,11 +54,76 @@ def _atomic_export(path, extension, write):
     return path
 
 
+def export_article_xlsx(costs, path, *, article_labels):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+
+    def write(temp):
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Monatskosten"
+        sheet.append(("Monat", "Nettokosten (EUR)", "Datenlage"))
+        for month in costs.months:
+            amount = None if month.amount_cents is None else Decimal(month.amount_cents).scaleb(-2)
+            sheet.append((str(month.period), amount, article_month_status(month)))
+        total = costs.total_cents
+        sheet.append((article_total_label(costs), None if total is None else Decimal(total).scaleb(-2)))
+        for cell in sheet["B"][1:]:
+            cell.number_format = '#,##0.00 "EUR"'
+        for cell in (*sheet[1], *sheet[sheet.max_row]):
+            cell.font = Font(bold=True)
+        sheet.freeze_panes = "A2"
+        sheet.column_dimensions["A"].width = 33
+        sheet.column_dimensions["B"].width = 22
+        sheet.column_dimensions["C"].width = 23
+
+        selection = workbook.create_sheet("Auswahl")
+        selection.append(("Kostenstelle", None, "Artikelnummer", "Bezeichnung"))
+        for cell in selection[1]:
+            cell.font = Font(bold=True)
+        selection.column_dimensions["A"].width = 52
+        selection.column_dimensions["C"].width = 18
+        selection.column_dimensions["D"].width = 70
+        selection.freeze_panes = "A2"
+        for row, center in enumerate(costs.cost_centers, 2):
+            selection.cell(row, 1, center).data_type = "s"
+        for row, key in enumerate(costs.article_keys, 2):
+            if key[0] == "material":
+                selection.cell(row, 3, key[1]).data_type = "s"
+            selection.cell(row, 4, article_labels[key]).data_type = "s"
+        workbook.save(temp)
+
+    return _atomic_export(path, ".xlsx", write)
+
+
 def _scope_lines(scope):
     return wrap(scope, 100)[:2]
 
 
+def _table_row_style(index, row_count, accent):
+    if index == 0:
+        return accent, "#FFFFFF", True
+    if index == row_count - 1:
+        return "#E6EDF3", NAVY, True
+    return "#F4F7FA" if index % 2 else "#FFFFFF", NAVY, False
+
+
+def export_article_pdf(costs, path, *, article_labels):
+    periods = tuple(month.period for month in costs.months)
+    return _render_pdf(build_article_pages(costs, article_labels), path, period=period_label(periods),
+                       title="Artikelauswertung")
+
+
 def export_pdf(report, path, *, profile="detail", design="neutral", options=None):
+    branded = _design(design)
+    return _render_pdf(build_report_pages(report, profile, options=options), path,
+                       period=period_label(report.periods),
+                       title=PROFILE_NAMES[profile] if profile == "custom" else "Controlling-Standardbericht",
+                       cover=(PROFILE_NAMES[profile], len(report.group.cost_centers), _cover_date(report.periods))
+                       if branded else None)
+
+
+def _render_pdf(pages, path, *, period, title, cover=None):
     from reportlab.pdfgen import canvas
     from reportlab.lib.colors import HexColor
     from reportlab.lib.utils import ImageReader
@@ -65,16 +136,14 @@ def export_pdf(report, path, *, profile="detail", design="neutral", options=None
     pdfmetrics.registerFont(TTFont("ReportSans", str(font_dir / "DejaVuSans.ttf")))
     pdfmetrics.registerFont(TTFont("ReportSansBold", str(font_dir / "DejaVuSans-Bold.ttf")))
 
-    branded = _design(design)
-    pages = build_report_pages(report, profile, options=options)
-    period = period_label(report.periods)
+    branded = cover is not None
     page_count = len(pages) + int(branded)
     left = 73.5 if branded else 40
     width = 828 if branded else 880
 
     def write(temp):
         c = canvas.Canvas(str(temp), pagesize=(W, H))
-        c.setTitle(PROFILE_NAMES[profile] if profile == "custom" else "Controlling-Standardbericht")
+        c.setTitle(title)
 
         def text(value, x, y, size, color=NAVY, bold=False):
             c.setFillColor(HexColor(color))
@@ -87,12 +156,13 @@ def export_pdf(report, path, *, profile="detail", design="neutral", options=None
             c.drawString(x, y, value)
 
         if branded:
+            profile_name, center_count, cover_date = cover
             c.drawImage(str(DHZC_ASSETS / "cover.png"), 0, 0, W, H)
             text("Controlling", 392, 245, 14, "#FFFFFF")
             text("Controlling-", 392, 185, 32, "#FFFFFF", True)
-            text(PROFILE_NAMES[profile], 392, 146, 32, "#FFFFFF", True)
-            text(f"{len(report.group.cost_centers)} Kostenstellen", 392, 112, 16, "#FFFFFF")
-            text(_cover_date(report.periods), 392, 79, 14, "#FFFFFF")
+            text(profile_name, 392, 146, 32, "#FFFFFF", True)
+            text(f"{center_count} Kostenstellen", 392, 112, 16, "#FFFFFF")
+            text(cover_date, 392, 79, 14, "#FFFFFF")
             c.showPage()
         for n, page in enumerate(pages, 1 + int(branded)):
             if branded:
@@ -116,6 +186,23 @@ def export_pdf(report, path, *, profile="detail", design="neutral", options=None
                 palette = (DHZC_NAVY, "#EA5451", *COLORS[2:]) if branded else COLORS
                 c.drawImage(ImageReader(chart_image(page.chart, height=height / 72, width=width / 72, colors=palette)), left, bottom,
                             width=width, height=height, preserveAspectRatio=True, anchor="c")
+            elif page.cost_table:
+                accent = DHZC_NAVY if branded else NAVY
+                for idx, row in enumerate(page.cost_table):
+                    fill, color, bold = _table_row_style(idx, len(page.cost_table), accent)
+                    y = (423 if branded else 408) - (idx + 1) * TABLE_ROW_HEIGHT
+                    c.setFillColor(HexColor(fill))
+                    c.rect(left, y, width, TABLE_ROW_HEIGHT, fill=1, stroke=0)
+                    x = left
+                    for column, (value, fraction) in enumerate(zip(row, TABLE_COLUMN_FRACTIONS)):
+                        column_width = width * fraction
+                        if column == 1:
+                            font = "ReportSansBold" if bold else "ReportSans"
+                            value_width = pdfmetrics.stringWidth(value, font, 13)
+                            text(value, x + column_width - 10 - value_width, y + 7, 13, color, bold)
+                        else:
+                            text(value, x + 10, y + 7, 13, color, bold)
+                        x += column_width
             else:
                 y = 410 if branded else 390
                 if page.metric:
@@ -144,7 +231,20 @@ def export_pdf(report, path, *, profile="detail", design="neutral", options=None
     return _atomic_export(path, ".pdf", write)
 
 
+def export_article_pptx(costs, path, *, article_labels):
+    periods = tuple(month.period for month in costs.months)
+    return _render_pptx(build_article_pages(costs, article_labels), path, period=period_label(periods))
+
+
 def export_pptx(report, path, *, profile="detail", design="neutral", options=None):
+    branded = _design(design)
+    return _render_pptx(build_report_pages(report, profile, options=options), path,
+                        period=period_label(report.periods),
+                        cover=(PROFILE_NAMES[profile], len(report.group.cost_centers), _cover_date(report.periods))
+                        if branded else None)
+
+
+def _render_pptx(pages, path, *, period, cover=None):
     from pptx import Presentation
     from pptx.chart.data import CategoryChartData
     from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION, XL_TICK_LABEL_POSITION, XL_MARKER_STYLE, XL_LABEL_POSITION
@@ -156,9 +256,7 @@ def export_pptx(report, path, *, profile="detail", design="neutral", options=Non
     from openpyxl import load_workbook
     from openpyxl.utils import get_column_letter
 
-    branded = _design(design)
-    pages = build_report_pages(report, profile, options=options)
-    period = period_label(report.periods)
+    branded = cover is not None
     page_count = len(pages) + int(branded)
     left = 73.5 if branded else 40
     width = 828 if branded else 880
@@ -196,7 +294,8 @@ def export_pptx(report, path, *, profile="detail", design="neutral", options=Non
             r.shadow.inherit = False
 
         if branded:
-            cover = prs.slides[0]
+            profile_name, center_count, cover_date = cover
+            cover_slide = prs.slides[0]
             body_layout = prs.slides[1].slide_layout
             # Use the original first slide and the original body layout/master;
             # remove the empty example slide, not its layout.
@@ -211,10 +310,10 @@ def export_pptx(report, path, *, profile="detail", design="neutral", options=Non
                     paragraph.font.bold = bold
                     paragraph.font.color.rgb = rgb(color)
                 return ph
-            fill_placeholder(cover.placeholders[0], "Controlling-\n" + PROFILE_NAMES[profile], 32, "#FFFFFF", True)
-            fill_placeholder(cover.placeholders[1], "Controlling", 14, "#FFFFFF")
-            fill_placeholder(cover.placeholders[12], f"{len(report.group.cost_centers)} Kostenstellen", 16, "#FFFFFF")
-            date_ph = fill_placeholder(cover.placeholders[10], _cover_date(report.periods), 14, "#FFFFFF")
+            fill_placeholder(cover_slide.placeholders[0], "Controlling-\n" + profile_name, 32, "#FFFFFF", True)
+            fill_placeholder(cover_slide.placeholders[1], "Controlling", 14, "#FFFFFF")
+            fill_placeholder(cover_slide.placeholders[12], f"{center_count} Kostenstellen", 16, "#FFFFFF")
+            date_ph = fill_placeholder(cover_slide.placeholders[10], cover_date, 14, "#FFFFFF")
             date_ph.width = Pt(430)
 
         for n, page in enumerate(pages, 1 + int(branded)):
@@ -318,6 +417,31 @@ def export_pptx(report, path, *, profile="detail", design="neutral", options=Non
                 stream = BytesIO()
                 wb.save(stream)
                 workbook.update_from_xlsx_blob(stream.getvalue())
+            elif page.cost_table:
+                row_count = len(page.cost_table)
+                table = slide.shapes.add_table(row_count, 3, Pt(left), Pt(117 if branded else 132),
+                                               Pt(width), Pt(TABLE_ROW_HEIGHT * row_count)).table
+                table.first_row = table.horz_banding = False
+                for column, fraction in zip(table.columns, TABLE_COLUMN_FRACTIONS):
+                    column.width = Pt(width * fraction)
+                accent = DHZC_NAVY if branded else NAVY
+                for idx, row in enumerate(page.cost_table):
+                    fill, color, bold = _table_row_style(idx, row_count, accent)
+                    for column, value in enumerate(row):
+                        cell = table.cell(idx, column)
+                        cell.text = value
+                        cell.fill.solid()
+                        cell.fill.fore_color.rgb = rgb(fill)
+                        cell.margin_left = cell.margin_right = Pt(10)
+                        cell.margin_top = cell.margin_bottom = Pt(1)
+                        cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+                        cell.text_frame.word_wrap = False
+                        paragraph = cell.text_frame.paragraphs[0]
+                        paragraph.alignment = PP_ALIGN.RIGHT if column == 1 else PP_ALIGN.LEFT
+                        paragraph.font.name = "Arial"
+                        paragraph.font.size = Pt(13)
+                        paragraph.font.bold = bold
+                        paragraph.font.color.rgb = rgb(color)
             else:
                 y = 118 if branded else 140
                 if page.metric:

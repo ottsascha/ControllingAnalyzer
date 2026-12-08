@@ -9,15 +9,29 @@ from PySide6.QtWidgets import (
     QGroupBox, QLabel, QPushButton, QListWidget, QListWidgetItem, QComboBox,
     QCheckBox, QLineEdit, QPlainTextEdit, QFileDialog, QMessageBox,
     QInputDialog, QProgressBar, QSplitter, QScrollArea, QFrame, QLayout,
+    QDialog, QAbstractItemView, QHeaderView, QTableWidget, QTableWidgetItem, QMenu,
 )
 
-from .analytics import ReportConfig
+from .analytics import (
+    ReportConfig, build_article_catalog, calculate_article_costs, matching_article_texts,
+    search_articles,
+)
 from .gui_workflow import load_source, output_paths, create_reports
-from .report_plan import CustomReportOptions, SCOPE_CHOICES, TOP_COUNTS
+from .models import Period
+from .report_plan import (
+    CustomReportOptions, SCOPE_CHOICES, TOP_COUNTS, article_month_status, article_total_label, money,
+)
+from .reporting import export_article_pdf, export_article_pptx, export_article_xlsx
 from .station_selection import DHZC_DEFAULT_REPORT_STATIONS, resolve_station_selection
+from .validation import ImportValidationError
 
 MONTH_NAMES = ("Januar", "Februar", "März", "April", "Mai", "Juni",
                "Juli", "August", "September", "Oktober", "November", "Dezember")
+ARTICLE_EXPORT_FORMATS = {
+    ".xlsx": ("Excel", export_article_xlsx),
+    ".pdf": ("PDF", export_article_pdf),
+    ".pptx": ("PowerPoint", export_article_pptx),
+}
 
 
 class Job(QThread):
@@ -106,15 +120,191 @@ def set_checks(list_widget, values):
         list_widget.blockSignals(previous)
 
 
-def add_checked(list_widget, label, value):
+def add_checked(list_widget, label, value, *, checked=True):
     if isinstance(list_widget, MonthGrid):
         list_widget.add(label, value)
         return
     item = QListWidgetItem(label)
     item.setData(Qt.ItemDataRole.UserRole, value)
     item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-    item.setCheckState(Qt.CheckState.Checked)
+    item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
     list_widget.addItem(item)
+    return item
+
+
+class ArticleAnalysisDialog(QDialog):
+    def __init__(self, result, config: ReportConfig, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Artikelauswertung")
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.resize(650, 740)
+        self.result = result
+        self.config = config
+        self.catalog = build_article_catalog(result)
+        self.costs = None
+        layout = QVBoxLayout(self)
+
+        centers = ", ".join(config.cost_centers)
+        scope_text = centers if len(config.cost_centers) <= 3 else f"{len(config.cost_centers)} Kostenstellen"
+        scope = QLabel(f"{config.year} · {scope_text}")
+        scope.setTextFormat(Qt.TextFormat.PlainText)
+        scope.setWordWrap(True)
+        scope.setToolTip(centers)
+        layout.addWidget(scope)
+
+        self.months = MonthGrid()
+        available = set(result.periods)
+        first, last = min(config.periods), max(config.periods)
+        selected = set(config.periods)
+        for month, name in enumerate(MONTH_NAMES, 1):
+            period = Period(config.year, month)
+            missing = period not in available
+            self.months.add(f"{name} *" if missing else name, period)
+            if missing and first <= period <= last:
+                selected.add(period)
+        self.months.set_checked(selected)
+        layout.addWidget(self.months)
+        if any(period not in available for period in self.months.values()):
+            layout.addWidget(QLabel("* Monat fehlt im Export"))
+
+        search_row = QHBoxLayout()
+        self.query = QLineEdit()
+        self.query.setPlaceholderText("Artikelnummer oder Bezeichnung")
+        self.query.setAccessibleName("Artikelnummer oder Bezeichnung")
+        search_row.addWidget(self.query, 1)
+        self.search_button = button("Suchen", self.run_search)
+        self.search_button.setEnabled(False)
+        search_row.addWidget(self.search_button)
+        layout.addLayout(search_row)
+        self.hits = QListWidget()
+        self.hits.setWordWrap(True)
+        layout.addWidget(self.hits, 1)
+        self.search_status = QLabel("Suche nach einem Artikel und markiere die gewünschten Treffer.")
+        self.search_status.setWordWrap(True)
+        layout.addWidget(self.search_status)
+
+        self.calculate_button = button("Monatskosten berechnen", self.calculate)
+        self.calculate_button.setEnabled(False)
+        layout.addWidget(self.calculate_button, alignment=Qt.AlignmentFlag.AlignRight)
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(("Monat", "Nettokosten", "Datenlage"))
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.verticalHeader().hide()
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        layout.addWidget(self.table, 2)
+        self.total = QLabel()
+        self.total.setWordWrap(True)
+        total_font = self.total.font()
+        total_font.setBold(True)
+        self.total.setFont(total_font)
+        layout.addWidget(self.total)
+
+        self.export_status = QLabel()
+        self.export_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.export_status.setWordWrap(True)
+        self.export_status.hide()
+        layout.addWidget(self.export_status)
+        footer = QHBoxLayout()
+        self.back_button = button("Zurück", self.reject)
+        footer.addWidget(self.back_button)
+        footer.addStretch(1)
+        self.export_button = QPushButton("Exportieren")
+        export_menu = QMenu(self.export_button)
+        for suffix, (name, _) in ARTICLE_EXPORT_FORMATS.items():
+            action = export_menu.addAction(f"{name} …")
+            action.triggered.connect(lambda checked=False, fmt=suffix: self.export_result(fmt))
+        self.export_button.setMenu(export_menu)
+        self.export_button.setEnabled(False)
+        footer.addWidget(self.export_button)
+        layout.addLayout(footer)
+
+        self.query.textChanged.connect(self.clear_search)
+        self.query.returnPressed.connect(self.run_search)
+        self.hits.itemChanged.connect(self.clear_result)
+        self.months.changed.connect(self.clear_result)
+        for action in (self.search_button, self.calculate_button, self.back_button, self.export_button):
+            action.setAutoDefault(False)
+        self.query.setFocus()
+
+    def clear_search(self):
+        self.hits.clear()
+        self.search_status.setText("Suche nach einem Artikel und markiere die gewünschten Treffer.")
+        self.search_button.setEnabled(bool(self.query.text().strip()))
+        self.clear_result()
+
+    def run_search(self):
+        query = self.query.text().strip()
+        if not query:
+            return
+        self.hits.clear()
+        self.hits.blockSignals(True)
+        for article in search_articles(self.catalog, query):
+            original = matching_article_texts(article, query)[0]
+            label = original if article.material_number else f"{original} · {article.key[1]}"
+            hit = add_checked(self.hits, label, article.key, checked=False)
+            hit.setToolTip("\n".join(article.original_texts))
+        self.hits.blockSignals(False)
+        self.search_status.setText(f"{self.hits.count()} Treffer. Markiere einen oder mehrere Artikel."
+                                   if self.hits.count() else "Keine passenden Artikel gefunden.")
+        self.clear_result()
+
+    def clear_result(self):
+        self.costs = None
+        self.table.setRowCount(0)
+        self.total.clear()
+        self.export_button.setEnabled(False)
+        self.export_status.hide()
+        self.calculate_button.setEnabled(bool(checked_values(self.hits) and self.months.checked()))
+
+    def calculate(self):
+        self.clear_result()
+        try:
+            costs = calculate_article_costs(self.result, checked_values(self.hits),
+                cost_centers=self.config.cost_centers, year=self.config.year,
+                periods=self.months.checked(), station_aliases={})
+        except ImportValidationError as exc:
+            QMessageBox.warning(self, "Auswahl prüfen", str(exc))
+            return
+        self.costs = costs
+        self.table.setRowCount(len(costs.months))
+        for i, month in enumerate(costs.months):
+            amount = "–" if month.amount_cents is None else money(month.amount_cents)
+            self.table.setItem(i, 0, QTableWidgetItem(MONTH_NAMES[month.period.month - 1]))
+            value = QTableWidgetItem(amount)
+            value.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.table.setItem(i, 1, value)
+            self.table.setItem(i, 2, QTableWidgetItem(article_month_status(month)))
+        total = costs.total_cents
+        if total is None:
+            self.total.setText("Keine Summe verfügbar. Die ausgewählten Monate fehlen im Export.")
+        else:
+            self.total.setText(f"{article_total_label(costs)} · {money(total)}")
+        self.export_button.setEnabled(True)
+
+    def export_result(self, suffix):
+        if self.costs is None:
+            return
+        name, exporter = ARTICLE_EXPORT_FORMATS[suffix]
+        filename, _ = QFileDialog.getSaveFileName(self, "Artikelauswertung speichern",
+            f"Artikelauswertung_{self.config.year}{suffix}", f"{name} (*{suffix})",
+            options=QFileDialog.Option.DontConfirmOverwrite)
+        if not filename:
+            return
+        path = Path(filename)
+        if not path.suffix:
+            path = path.with_suffix(suffix)
+        labels = {}
+        for index in range(self.hits.count()):
+            hit = self.hits.item(index)
+            if hit.checkState() == Qt.CheckState.Checked:
+                labels[tuple(hit.data(Qt.ItemDataRole.UserRole))] = hit.text()
+        try:
+            saved = exporter(self.costs, path, article_labels=labels)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, f"{name}-Export fehlgeschlagen", str(exc))
+            return
+        self.export_status.setText(f"Gespeichert: {saved.name}")
+        self.export_status.show()
 
 
 class MainWindow(QMainWindow):
@@ -171,7 +361,7 @@ class MainWindow(QMainWindow):
         qlayout.addWidget(self.findings, 1)
         splitter.addWidget(self.quality_box)
 
-        self.config_box = QGroupBox("3   Bericht konfigurieren")
+        self.config_box = QGroupBox("3   Auswertung konfigurieren")
         c = QVBoxLayout(self.config_box)
         # The macOS native layout may compress scrollable lists below their
         # minimum height. Reserve explicit spacing and allow panel scrolling.
@@ -212,6 +402,9 @@ class MainWindow(QMainWindow):
         month_buttons.addWidget(self.month_none)
         c.addLayout(month_buttons)
         c.addWidget(self.months)
+        self.article_button = button("Artikelauswertung …", self.open_article_analysis)
+        self.article_button.setAutoDefault(False)
+        c.addWidget(self.article_button, alignment=Qt.AlignmentFlag.AlignLeft)
         self.profile = QComboBox()
         for label, value in (("Management", "management"), ("Standard", "standard"),
                              ("Detail", "detail"), ("Benutzerdefiniert", "custom")):
@@ -356,9 +549,10 @@ class MainWindow(QMainWindow):
         self.controls.setEnabled(not busy)
         self.config_box.setEnabled(ready and not busy)
         self.export_box.setEnabled(ready and not busy)
-        self.export_button.setEnabled(ready and not busy and bool(checked_values(self.centers))
-            and bool(checked_values(self.months)) and self.year.currentData() is not None
-            and not issue
+        scope_ready = (ready and not busy and bool(checked_values(self.centers))
+                       and bool(checked_values(self.months)) and self.year.currentData() is not None)
+        self.article_button.setEnabled(scope_ready)
+        self.export_button.setEnabled(scope_ready and not issue
             and (self.pdf.isChecked() or self.pptx.isChecked())
             and bool(self.folder.text().strip()) and bool(self.name.text().strip()))
         self.open_pdf.setEnabled(not busy and any(p.suffix == ".pdf" for p in self.created))
@@ -500,7 +694,7 @@ class MainWindow(QMainWindow):
         self.update_months()
         if not self.folder.text():
             self.folder.setText(str(self.source.parent))
-        self.status.setText({"GRÜN": "Import abgeschlossen. Bericht konfigurieren.",
+        self.status.setText({"GRÜN": "Import abgeschlossen. Auswertung konfigurieren.",
                              "GELB": "Import mit Warnungen. Bitte Befunde prüfen; Export möglich.",
                              "ROT": "Kritische Datenfehler. Export gesperrt."}[quality.status])
         self.update_enabled()
@@ -542,6 +736,15 @@ class MainWindow(QMainWindow):
         if folder:
             self.folder.setText(folder)
 
+    def selected_report_scope(self, *, cost_types=None):
+        return ReportConfig(checked_values(self.centers), self.year.currentData(),
+                            checked_values(self.months), cost_types=cost_types)
+
+    def open_article_analysis(self):
+        if self.article_button.isEnabled():
+            dialog = ArticleAnalysisDialog(self.assessment.result, self.selected_report_scope(), self)
+            dialog.open()
+
     def start_export(self):
         if not self.export_button.isEnabled() or self.job is not None:
             return
@@ -560,8 +763,7 @@ class MainWindow(QMainWindow):
                 cost_types = selected
             options = CustomReportOptions(self.scope.currentData(), self.top_n.currentData(),
                 self.overview.isChecked(), self.monthly.isChecked(), self.rankings.isChecked())
-        config = ReportConfig(checked_values(self.centers), self.year.currentData(),
-                              checked_values(self.months), cost_types=cost_types)
+        config = self.selected_report_scope(cost_types=cost_types)
         result = self.assessment.result
         self.created = ()
         self.run_job(lambda progress: create_reports(result, config, paths, profile=profile,

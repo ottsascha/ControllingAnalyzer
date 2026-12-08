@@ -6,10 +6,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from openpyxl import load_workbook
+from pptx import Presentation
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 try:
+    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
-    from controlling_analyzer.gui import MainWindow, checked_values
+    from controlling_analyzer.gui import ArticleAnalysisDialog, MainWindow, checked_values
 except ImportError:
     QApplication = None
 
@@ -73,7 +77,100 @@ class GuiTests(unittest.TestCase):
         self.assertIn("ROT", self.window.quality_badge.text())
         self.assertFalse(self.window.quality_explanation.isVisible())
         self.assertFalse(self.window.export_button.isEnabled())
+        self.assertFalse(self.window.article_button.isEnabled())
         self.assertEqual(self.window.centers.count(), 0)
+
+    def test_article_analysis_reuses_scope_and_requires_confirmed_hits(self):
+        self.source.write_text(
+            "Kostenstelle;Kostenart;CO-Belegzeilentext;Jan 2025;Mrz 2025;Jan 2026\n"
+            "WD1i;Medikamente;001 / Albumin 20 %;10,01;0;200\n"
+            "WD1i;Medikamente;001 / Humanalbumin;-0,01;;\n"
+            "WD1i;Medikamente;002 / Albumin 5 %;20;;\n"
+            "WD2i;Medikamente;001 / Albumin 20 %;40;;\n",
+            encoding="utf-8",
+        )
+        self.window.start_import(self.source)
+        self.wait()
+        self.assertFalse(self.window.article_button.isEnabled())
+        self.window.year.setCurrentIndex(self.window.year.findData(2025))
+        self.window.centers.item(1).setCheckState(Qt.CheckState.Unchecked)
+        self.window.folder.clear()
+        self.assertFalse(self.window.export_button.isEnabled())
+        self.assertTrue(self.window.article_button.isEnabled())
+        self.window.article_button.click()
+        dialog = self.window.findChild(ArticleAnalysisDialog)
+        self.addCleanup(dialog.close)
+        self.assertTrue(dialog.isVisible())
+        self.assertFalse(dialog.export_button.isEnabled())
+        self.assertEqual(dialog.months.checked(), tuple(Period(2025, m) for m in (1, 2, 3)))
+        dialog.query.setText("Albumin")
+        dialog.search_button.click()
+        self.assertEqual(dialog.hits.count(), 2)
+        self.assertIn("001 / Albumin 20 %", dialog.hits.item(0).text())
+        self.assertFalse(dialog.calculate_button.isEnabled())
+        dialog.hits.item(0).setCheckState(Qt.CheckState.Checked)
+        dialog.calculate_button.click()
+        self.assertEqual([dialog.table.item(i, 1).text() for i in range(3)], ["10,00 EUR", "–", "0,00 EUR"])
+        self.assertEqual(dialog.table.item(1, 2).text(), "Fehlt im Export")
+        self.assertEqual(dialog.total.text(), "Summe der verfügbaren Monate · 10,00 EUR")
+        self.assertTrue(dialog.export_button.isEnabled())
+        dialog.hits.item(1).setCheckState(Qt.CheckState.Checked)
+        self.assertEqual(dialog.table.rowCount(), 0)
+        self.assertFalse(dialog.export_button.isEnabled())
+        dialog.calculate_button.click()
+        self.assertTrue(dialog.total.text().endswith("30,00 EUR"))
+
+        excel, pdf, powerpoint = dialog.export_button.menu().actions()
+        self.assertEqual([action.text() for action in (excel, pdf, powerpoint)],
+                         ["Excel …", "PDF …", "PowerPoint …"])
+        export_path = self.source.parent / "Albumin.xlsx"
+        with patch("controlling_analyzer.gui.QFileDialog.getSaveFileName",
+                   return_value=(str(export_path.with_suffix("")), "")):
+            excel.trigger()
+            self.assertIn("Albumin.xlsx", dialog.export_status.text())
+            original_bytes = export_path.read_bytes()
+            excel.trigger()
+        self.warnings.assert_called_once()
+        self.assertEqual(export_path.read_bytes(), original_bytes)
+        workbook = load_workbook(export_path)
+        self.addCleanup(workbook.close)
+        self.assertEqual(list(workbook["Monatskosten"].values), [
+            ("Monat", "Nettokosten (EUR)", "Datenlage"),
+            ("2025-01", 30, None), ("2025-02", None, "Fehlt im Export"), ("2025-03", 0, None),
+            ("Summe der verfügbaren Monate", 30, None),
+        ])
+        self.assertEqual(list(workbook["Auswahl"].values)[1:], [
+            ("WD1i", None, "001", "001 / Albumin 20 %"),
+            (None, None, "002", "002 / Albumin 5 %"),
+        ])
+
+        for action, suffix in ((pdf, ".pdf"), (powerpoint, ".pptx")):
+            with patch("controlling_analyzer.gui.QFileDialog.getSaveFileName",
+                       return_value=(str(export_path.with_suffix("")), "")) as save:
+                action.trigger()
+            self.assertTrue(save.call_args.args[2].endswith(suffix))
+            self.assertIn(f"Albumin{suffix}", dialog.export_status.text())
+        self.assertTrue(export_path.with_suffix(".pdf").read_bytes().startswith(b"%PDF-"))
+        slides = Presentation(export_path.with_suffix(".pptx")).slides
+        self.assertEqual(len(slides), 2)
+        table = next(shape.table for shape in slides[0].shapes if shape.has_table)
+        self.assertEqual([[cell.text for cell in row.cells] for row in table.rows], [
+            ["Monat", "Nettokosten", "Datenlage"],
+            ["2025-01", "30,00 EUR", ""], ["2025-02", "–", "Fehlt im Export"],
+            ["2025-03", "0,00 EUR", ""], ["Summe der verfügbaren Monate", "30,00 EUR", ""],
+        ])
+        selection_text = [shape.text for shape in slides[1].shapes if shape.has_text_frame]
+        self.assertTrue({"WD1i", "001 / Albumin 20 %", "002 / Albumin 5 %"} <= set(selection_text))
+        self.warnings.assert_called_once()
+        dialog.query.setText("002")
+        self.assertEqual(dialog.table.rowCount(), 0)
+        self.assertFalse(dialog.calculate_button.isEnabled())
+        self.assertFalse(dialog.export_button.isEnabled())
+        self.assertFalse(dialog.export_status.isVisible())
+        dialog.back_button.click()
+        self.assertFalse(dialog.isVisible())
+        self.assertTrue(self.window.isVisible())
+        self.assertEqual(checked_values(self.window.centers), ("WD1i",))
 
     def test_multiple_years_require_choice(self):
         write_source(self.source, ("Jan 2025", "Feb 2026"))
@@ -111,7 +208,6 @@ class GuiTests(unittest.TestCase):
         for i in range(self.window.cost_types.count()):
             item = self.window.cost_types.item(i)
             if item.text() == "Material":
-                from PySide6.QtCore import Qt
                 item.setCheckState(Qt.CheckState.Checked)
         self.window.overview.setChecked(False)
         self.window.monthly.setChecked(False)

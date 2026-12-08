@@ -1,5 +1,6 @@
-"""Deterministic, cent-exact standard-report analytics, without UI or charts."""
+"""Deterministic, cent-exact analytics, without UI or charts."""
 from collections import Counter, defaultdict
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from .models import ImportResult, Period
@@ -66,21 +67,116 @@ class StandardReport:
     selected_cost_types: tuple[str, ...] | None = None
 
 
-def resolve_periods(result: ImportResult, config: ReportConfig) -> tuple[Period, ...]:
-    """Single-year reports; require an explicit choice with multi-year input."""
+def resolve_periods(result: ImportResult, config: ReportConfig, *,
+                    allow_missing: bool = False) -> tuple[Period, ...]:
+    """Resolve months within one available year, optionally retaining export gaps."""
     available = set(result.periods)
     if config.periods is not None:
         selected = tuple(config.periods)
         if not selected or len(set(selected)) != len(selected):
             raise ImportValidationError("Berichtsmonate fehlen oder wurden doppelt ausgewählt.")
-        if not set(selected) <= available:
+        if not allow_missing and not set(selected) <= available:
             raise ImportValidationError("Ausgewählte Berichtsmonate fehlen im Export.")
+        if allow_missing and any(not 1 <= p.month <= 12 for p in selected):
+            raise ImportValidationError("Ungültiger Berichtsmonat.")
     else:
         selected = tuple(p for p in available if config.year is None or p.year == config.year)
     years = {p.year for p in selected}
-    if len(years) != 1 or (config.year is not None and years != {config.year}):
+    if (len(years) != 1 or (config.year is not None and years != {config.year})
+            or not years <= {p.year for p in available}):
         raise ImportValidationError("Bitte ein einzelnes vorhandenes Berichtsjahr auswählen.")
     return tuple(sorted(selected))
+
+
+@dataclass(frozen=True)
+class Article:
+    key: tuple[str, ...]
+    original_texts: tuple[str, ...]
+
+    @property
+    def material_number(self) -> str | None:
+        return self.key[1] if self.key[0] == "material" else None
+
+
+def build_article_catalog(result: ImportResult) -> tuple[Article, ...]:
+    """List all booked positions using the same identity as the reports."""
+    texts_by_key = defaultdict(set)
+    for booking in result.bookings:
+        texts_by_key[booking.item_key].add(booking.original_text)
+    return tuple(Article(key, tuple(sorted(texts))) for key, texts in sorted(texts_by_key.items()))
+
+
+def matching_article_texts(article: Article, query: str) -> tuple[str, ...]:
+    words = query.casefold().split()
+    matches = []
+    for original in article.original_texts:
+        searchable = original.casefold()
+        if words and all(word in searchable for word in words):
+            matches.append(original)
+    return tuple(matches)
+
+
+def search_articles(catalog: tuple[Article, ...], query: str) -> tuple[Article, ...]:
+    """Match numbers and any original spelling without selecting an article."""
+    if not query.strip():
+        return ()
+    matches = (article for article in catalog if matching_article_texts(article, query))
+    return tuple(sorted(matches, key=lambda article: (article.material_number != query.strip(), article.key)))
+
+
+@dataclass(frozen=True)
+class ArticleMonth:
+    period: Period
+    amount_cents: int | None
+    booking_count: int
+
+
+@dataclass(frozen=True)
+class ArticleCosts:
+    article_keys: tuple[tuple[str, ...], ...]
+    cost_centers: tuple[str, ...]
+    months: tuple[ArticleMonth, ...]
+
+    @property
+    def total_cents(self) -> int | None:
+        amounts = [month.amount_cents for month in self.months if month.amount_cents is not None]
+        return sum(amounts) if amounts else None
+
+
+def calculate_article_costs(
+    result: ImportResult,
+    article_keys: Iterable[Sequence[str]],
+    *,
+    cost_centers: Iterable[str],
+    year: int,
+    periods: Iterable[Period],
+    station_aliases=None,
+) -> ArticleCosts:
+    """Sum the confirmed selection, leaving missing export months without amounts."""
+    keys = tuple(dict.fromkeys(tuple(key) for key in article_keys))
+    if not keys:
+        raise ImportValidationError("Bitte mindestens einen Artikel auswählen.")
+    centers = tuple(cost_centers)
+    config = ReportConfig(centers, year, tuple(periods))
+    quality = assess_quality(result, selected_cost_centers=centers, station_aliases=station_aliases)
+    quality.require_valid()
+    selected_periods = resolve_periods(result, config, allow_missing=True)
+    selected_centers = set(quality.resolved_cost_centers)
+    selected_keys = set(keys)
+    totals = dict.fromkeys(set(result.periods).intersection(selected_periods), 0)
+    counts = Counter()
+    found = set()
+    for booking in result.bookings:
+        key = booking.item_key
+        if key in selected_keys:
+            found.add(key)
+            if booking.cost_center in selected_centers and booking.period in totals:
+                totals[booking.period] += booking.amount_cents
+                counts[booking.period] += 1
+    if found != selected_keys:
+        raise ImportValidationError("Ausgewählte Artikel fehlen im Export.")
+    months = tuple(ArticleMonth(period, totals.get(period), counts[period]) for period in selected_periods)
+    return ArticleCosts(keys, quality.resolved_cost_centers, months)
 
 
 def common_year_periods(result: ImportResult, year: int, comparison_year: int):

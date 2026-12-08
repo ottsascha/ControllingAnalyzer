@@ -7,7 +7,8 @@ from dataclasses import replace
 from pathlib import Path
 
 from controlling_analyzer.analytics import (
-    ReportConfig, build_standard_report, common_year_periods, validate_report,
+    ReportConfig, build_article_catalog, build_standard_report, calculate_article_costs,
+    common_year_periods, search_articles, validate_report,
 )
 from controlling_analyzer.importers import import_csv
 from controlling_analyzer.models import Period
@@ -40,6 +41,60 @@ class AnalyticsTests(unittest.TestCase):
 
     def report(self, centers=("A", "B"), **kwargs):
         return build_standard_report(self.result, ReportConfig(centers, **kwargs), station_aliases={})
+
+    def test_article_search_groups_only_identical_item_keys(self):
+        rows = [
+            ["A", "Medikamente", "001 / Albumin 20 %", "1", "1"],
+            ["B", "Material", "001 / Humanalbumin", "2", "1"],
+            ["B", "Medikamente", "002 / Albumin 5 %", "3", "1"],
+            ["B", "Material", "Albumin Zubehör", "4", "1"],
+            ["B", "Medikamente", "Albumin Zubehör", "5", "1"],
+        ]
+        catalog = build_article_catalog(self.write(["Jan"], rows))
+        hits = search_articles(catalog, " ALBUMIN ")
+        self.assertEqual([article.material_number for article in hits], ["001", "002", None, None])
+        self.assertEqual(hits[0].original_texts, ("001 / Albumin 20 %", "001 / Humanalbumin"))
+        self.assertEqual(search_articles(catalog, "001"), hits[:1])
+        self.assertEqual(search_articles(catalog, "albumin 20"), hits[:1])
+        self.assertEqual(search_articles(catalog, "fehlend"), ())
+        self.assertEqual(search_articles(catalog, " "), ())
+
+    def test_article_costs_include_credits_and_keep_missing_distinct(self):
+        january, february, march, april, may = (Period(2025, month) for month in range(1, 6))
+        result = self.write(["Jan", "Feb", "Apr", "Mai", "Jan 2026"], [
+            ["WD1i", "Medikamente", "001 / Albumin 20 %", "1", "5,01", "0", "-1,01", "", "300"],
+            ["WD1i", "Medikamente", "001 / Humanalbumin", "2", "-0,01", "", "", "", ""],
+            ["WD1i", "Medikamente", "002 / Albumin 5 %", "3", "20", "", "", "", ""],
+            ["WD2i", "Medikamente", "001 / Albumin 20 %", "4", "40", "", "", "", ""],
+        ])
+        key = ("material", "001")
+        costs = calculate_article_costs(result, (key,), cost_centers=("WD1i",), year=2025,
+                                       periods=(may, january, march, february, april))
+        self.assertEqual(costs.article_keys, (key,))
+        self.assertEqual(costs.cost_centers, ("WD1i",))
+        self.assertEqual([(m.period, m.amount_cents, m.booking_count) for m in costs.months], [
+            (january, 500, 2), (february, 0, 1), (march, None, 0), (april, -101, 1), (may, 0, 0),
+        ])
+        self.assertEqual(costs.total_cents, 399)
+        both = calculate_article_costs(result, (key, ("material", "002"), key),
+                                       cost_centers=("WD1i", "WD2i"), year=2025, periods=(january,))
+        self.assertEqual(both.total_cents, 6500)
+        self.assertEqual(both.article_keys, (key, ("material", "002")))
+        missing = calculate_article_costs(result, (key,), cost_centers=("WD1i",), year=2025, periods=(march,))
+        self.assertIsNone(missing.total_cents)
+
+    def test_article_costs_reject_invalid_selections(self):
+        key = ("material", "001")
+        config = dict(cost_centers=("A",), year=2025, periods=(Period(2025, 1),))
+        for articles, override in (
+            ((), {}), ((key, ("material", "unknown")), {}),
+            ((key,), {"cost_centers": ("unknown",)}), ((key,), {"cost_centers": ()}),
+            ((key,), {"periods": ()}), ((key,), {"periods": (Period(2025, 13),)}),
+            ((key,), {"periods": (Period(2025, 1), Period(2025, 1))}),
+            ((key,), {"year": 2026, "periods": (Period(2026, 1),)}),
+        ):
+            with self.subTest(articles=articles, override=override), self.assertRaises(ImportValidationError):
+                calculate_article_costs(self.result, articles, **(config | override))
 
     def test_group_and_station_totals(self):
         r = self.report()

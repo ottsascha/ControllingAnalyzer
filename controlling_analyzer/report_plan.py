@@ -1,4 +1,4 @@
-"""Shared, renderer-independent pages for the standard PDF and PPTX reports."""
+"""Shared, renderer-independent pages for PDF and PowerPoint reports."""
 from dataclasses import dataclass
 from textwrap import wrap
 
@@ -39,6 +39,20 @@ def money(cents):
     return f"{sign}{euros:,}".replace(",", ".") + f",{cent:02d} EUR"
 
 
+def article_month_status(month):
+    if month.amount_cents is None:
+        return "Fehlt im Export"
+    return "" if month.booking_count else "Keine Buchung"
+
+
+def article_total_label(costs):
+    if costs.total_cents is None:
+        return "Keine Summe verfügbar"
+    if any(month.amount_cents is None for month in costs.months):
+        return "Summe der verfügbaren Monate"
+    return "Gesamtsumme"
+
+
 @dataclass(frozen=True)
 class Series:
     label: str
@@ -60,6 +74,7 @@ class Page:
     lines: tuple[str, ...] = ()
     metric: str = ""
     note: str = ""
+    cost_table: tuple[tuple[str, str, str], ...] = ()
 
 
 def compact(text, max_chars=43):
@@ -121,6 +136,23 @@ def _text_pages(title, scope, lines, *, metric="", note=""):
     return [Page(title if idx == 0 else title + " (Fortsetzung)", scope,
                  lines=chunk, metric=metric if idx == 0 else "", note=note)
             for idx, chunk in enumerate(chunks)]
+
+
+def build_article_pages(costs, article_labels):
+    periods = tuple(month.period for month in costs.months)
+    scope = (costs.cost_centers[0] if len(costs.cost_centers) == 1
+             else f"{len(costs.cost_centers)} ausgewählte Kostenstellen")
+    rows = [("Monat", "Nettokosten", "Datenlage")]
+    for month in costs.months:
+        value = "–" if month.amount_cents is None else money(month.amount_cents)
+        rows.append((str(month.period), value, article_month_status(month)))
+    total = costs.total_cents
+    rows.append((article_total_label(costs), "–" if total is None else money(total), ""))
+    summary = Page("Artikelauswertung", scope, cost_table=tuple(rows))
+    selection = _text_pages("Ausgewählte Kostenstellen und Artikel", period_label(periods),
+                            ("Kostenstellen", *costs.cost_centers, "Artikel",
+                             *(article_labels[key] for key in costs.article_keys)))
+    return (summary, *selection)
 
 
 def _custom_pages(pages, report, options, bar, line):
