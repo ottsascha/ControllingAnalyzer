@@ -54,7 +54,7 @@ class ExportResponse:
 
 
 def create_reports(result: ImportResult, config: ReportConfig, paths, *,
-                   profile, design, progress=lambda message: None):
+                   profile, design, options=None, progress=lambda message: None):
     progress("Berichtsdaten werden geprüft und berechnet …")
     report = build_standard_report(result, config, station_aliases={})
     created, errors = [], []
@@ -64,7 +64,7 @@ def create_reports(result: ImportResult, config: ReportConfig, paths, *,
         progress(f"{fmt[1:].upper()} wird erstellt …")
         try:
             exporter = {".pdf": export_pdf, ".pptx": export_pptx}[fmt]
-            created.append(exporter(report, path, profile=profile, design=design))
+            created.append(exporter(report, path, profile=profile, design=design, options=options))
         except Exception as exc:
             errors.append(f"{path.name}: {exc}")
     return ExportResponse(tuple(created), tuple(errors))

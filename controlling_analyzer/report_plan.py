@@ -9,8 +9,28 @@ COLORS = ("#135B86", "#E29036", "#258D82", "#8B5AA6", "#AD5461")
 NAVY = "#12324C"
 MUTED = "#52697A"
 SOURCE = "Quelle: lokaler Controlling-Export | Nettokosten in EUR"
-PROFILES = ("management", "standard", "detail")
-PROFILE_NAMES = {"management": "Managementbericht", "standard": "Standardbericht", "detail": "Detailbericht"}
+PROFILES = ("management", "standard", "detail", "custom")
+PROFILE_NAMES = {"management": "Managementbericht", "standard": "Standardbericht",
+                 "detail": "Detailbericht", "custom": "Individueller Bericht"}
+SCOPE_CHOICES = (("Als Gruppe", "group"), ("Einzeln", "stations"), ("Gruppe und einzeln", "both"))
+TOP_COUNTS = (3, 5, 10, 20)
+
+
+@dataclass(frozen=True)
+class CustomReportOptions:
+    scope: str = "group"
+    top_n: int = 10
+    overview: bool = True
+    monthly: bool = True
+    rankings: bool = True
+
+    def __post_init__(self):
+        if self.scope not in {value for _, value in SCOPE_CHOICES}:
+            raise ValueError("Bitte eine gültige Stationsdarstellung wählen.")
+        if self.top_n not in TOP_COUNTS:
+            raise ValueError("Bitte Top 3, 5, 10 oder 20 wählen.")
+        if not (self.overview or self.monthly or self.rankings):
+            raise ValueError("Bitte mindestens eine Auswertung auswählen.")
 
 
 def money(cents):
@@ -103,7 +123,53 @@ def _text_pages(title, scope, lines, *, metric="", note=""):
             for idx, chunk in enumerate(chunks)]
 
 
-def build_report_pages(report: StandardReport, profile="detail"):
+def _custom_pages(pages, report, options, bar, line):
+    group = report.group
+    centers = group.cost_centers
+    period = period_label(report.periods)
+    categories = report.selected_cost_types
+    category_lines = ["Kostenarten: Alle"] if categories is None else ["Ausgewählte Kostenarten:", *categories]
+    pages.extend(_text_pages(PROFILE_NAMES["custom"], "Berichtsauswahl",
+        [f"Berichtszeitraum: {period}", f"Datenqualität: {report.quality.status}",
+         "Ausgewählte Kostenstellen:", *centers, *category_lines]))
+
+    if len(centers) == 1 or options.scope == "stations":
+        scopes = [(s, s.cost_centers[0]) for s in report.stations]
+    else:
+        scopes = [(group, f"Stationsgruppe ({len(centers)} Kostenstellen)")]
+        if options.scope == "both":
+            scopes.extend((s, s.cost_centers[0]) for s in report.stations)
+
+    def ranking(items, context):
+        batches = _chunks(items, 10)
+        for i, batch in enumerate(batches):
+            title = f"Top {options.top_n} Positionen"
+            if len(batches) > 1:
+                title += f" ({i + 1}/{len(batches)})"
+            bar(title, context, [item.label for item in batch],
+                [item.total_cents for item in batch], ranks=True, rank_offset=i * 10)
+
+    for scope, context in scopes:
+        if options.overview:
+            pages.extend(_text_pages("Kostenübersicht", context, [f"Berichtszeitraum: {period}"],
+                                     metric=money(scope.total_cents)))
+            by_cost = sorted(scope.categories, key=lambda cat: (-cat.total_cents, cat.name))
+            for batch in _chunks(by_cost, 10):
+                bar("Kosten nach Kostenart", context, [cat.name for cat in batch],
+                    [cat.total_cents for cat in batch])
+        if options.monthly:
+            line("Nettokosten im Monatsverlauf", context, ("Nettokosten (EUR)",), (scope.monthly_cents,))
+        if options.rankings:
+            if not scope.items:
+                pages.extend(_text_pages("Top-Positionen", context,
+                                         ["Keine Buchungen in der Berichtsauswahl."]))
+            ranking(scope.top(options.top_n), context)
+            if len(scope.categories) > 1:
+                for category in scope.categories:
+                    ranking(category.top(options.top_n), f"{context} | {category.name}")
+
+
+def build_report_pages(report: StandardReport, profile="detail", *, options=None):
     validate_report(report)
     if profile not in PROFILES:
         raise ValueError(f"Unbekanntes Berichtsprofil: {profile}")
@@ -122,10 +188,10 @@ def build_report_pages(report: StandardReport, profile="detail"):
         pages.append(Page(title, context, ChartSpec("line", month_labels, series),
                           note=" ".join(filter(None, (note, date_note)))))
 
-    def bar(title, context, labels, amounts, note="", *, ranks=False):
+    def bar(title, context, labels, amounts, note="", *, ranks=False, rank_offset=0):
         if not labels:
             return
-        prefix = tuple(f"{i + 1}. " for i in range(len(labels))) if ranks else ("",) * len(labels)
+        prefix = tuple(f"{i + rank_offset + 1}. " for i in range(len(labels))) if ranks else ("",) * len(labels)
         full = tuple(p + s for p, s in zip(prefix, labels))
         # Two-line category labels avoid most separate label pages.
         wrapped = [wrap(s, 43) or [""] for s in full]
@@ -136,6 +202,10 @@ def build_report_pages(report: StandardReport, profile="detail"):
                           note=note + (" Vollständige Bezeichnungen auf der Folgeseite." if clipped else "")))
         if clipped:
             pages.extend(_text_pages("Bezeichnungen zum Diagramm", context, full))
+
+    if profile == "custom":
+        _custom_pages(pages, report, options or CustomReportOptions(), bar, line)
+        return tuple(pages + _quality_pages(report))
 
     pages.extend(_text_pages("Controlling-" + PROFILE_NAMES[profile], scope + " | Gesamtkosten",
         [f"Datenqualität: {report.quality.status}", f"Berichtszeitraum: {period_label(periods)}",
@@ -208,14 +278,17 @@ def build_report_pages(report: StandardReport, profile="detail"):
                             lines=tuple(wrap(item.label, 88))[:2], note=pages[-1].note + (" Vollständige Bezeichnung auf der Folgeseite." if len(wrap(item.label, 88)) > 2 else ""))
                 if len(wrap(item.label, 88)) > 2:
                     pages.extend(_text_pages("Vollständige Positionsbezeichnung", context, [item.label]))
+    return tuple(pages + _quality_pages(report))
+
+
+def _quality_pages(report):
     findings = []
     for f in report.quality.findings:
         count = f" ({f.count})" if f.count is not None else ""
         findings.append(f"[{f.severity}] {f.message}{count}")
         findings.extend(f"    {detail}" for detail in f.details)
-    pages.extend(_text_pages("Datenqualität und Plausibilität", "Gesamter Quellexport / Berichtsauswahl",
+    return _text_pages("Datenqualität und Plausibilität", "Gesamter Quellexport / Berichtsauswahl",
         [f"Ampel: {report.quality.status}", "Importbefunde beziehen sich auf den gesamten Export. Berichtszahlen beziehen sich auf die Auswahl.",
          "Die Ampel bestätigt die definierten Prüfungen, nicht die Vollständigkeit des Quellsystems.",
          "Rankings nach Nettokosten des gesamten Berichtszeitraums; keine Mengenanalyse.",
-         "Materialnummern gruppiert; innerhalb der Kostenarten bleiben Zuordnungen getrennt.", *findings]))
-    return tuple(pages)
+         "Materialnummern gruppiert; innerhalb der Kostenarten bleiben Zuordnungen getrennt.", *findings])

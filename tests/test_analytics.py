@@ -82,6 +82,19 @@ class AnalyticsTests(unittest.TestCase):
         self.assertEqual(r.group.total_cents, 5000)
         self.assertEqual(r.group.top(1)[0].key, ("material", "002"))
 
+    def test_cost_type_filter_recalculates_entire_report(self):
+        r = self.report(cost_types=("Medikamente",))
+        self.assertEqual(r.selected_cost_types, ("Medikamente",))
+        self.assertEqual(r.group.monthly_cents, (700, 0, 0))
+        self.assertEqual([s.total_cents for s in r.stations], [0, 700])
+        self.assertEqual([c.name for c in r.group.categories], ["Medikamente"])
+        self.assertEqual(r.group.top(1)[0].total_cents, 500)
+        self.assertEqual(r.group.top(1)[0].original_texts, ("001 / Andere Variante",))
+        self.assertEqual(self.report().group.total_cents, 6800)
+        for invalid in ((), ("Fehlt",)):
+            with self.subTest(invalid=invalid), self.assertRaises(ImportValidationError):
+                self.report(cost_types=invalid)
+
     def test_nonexported_month_never_zero(self):
         self.assertNotIn(Period(2025, 3), self.report().periods)
         with self.assertRaises(ImportValidationError):

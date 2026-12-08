@@ -10,7 +10,8 @@ from pptx import Presentation
 
 from controlling_analyzer.analytics import ReportConfig, build_standard_report
 from controlling_analyzer.importers import import_csv
-from controlling_analyzer.report_plan import build_report_pages, _text_pages
+from controlling_analyzer.gui_workflow import create_reports
+from controlling_analyzer.report_plan import CustomReportOptions, build_report_pages, _text_pages
 from controlling_analyzer.reporting import export_pdf, export_pptx
 from controlling_analyzer.validation import ImportValidationError
 
@@ -116,6 +117,54 @@ class ReportingTests(unittest.TestCase):
         self.assertTrue(all(any(p.title.startswith("Datenqualität") for p in pages) for pages in (management, standard, detail)))
         with self.assertRaises(ValueError):
             build_report_pages(self.report, "unknown")
+
+    def test_custom_scope_and_section_selection(self):
+        for mode, expected in (("group", ("Stationsgruppe (2 Kostenstellen)",)),
+                               ("stations", ("Teststation A", "Teststation B")),
+                               ("both", ("Stationsgruppe (2 Kostenstellen)", "Teststation A", "Teststation B"))):
+            with self.subTest(mode=mode):
+                options = CustomReportOptions(scope=mode, overview=False, rankings=False)
+                pages = build_report_pages(self.report, "custom", options=options)
+                self.assertEqual(tuple(p.scope for p in pages if p.chart), expected)
+                self.assertTrue(all(p.chart.kind == "line" for p in pages if p.chart))
+                self.assertFalse(any(p.metric for p in pages))
+        with self.assertRaises(ValueError):
+            CustomReportOptions(overview=False, monthly=False, rankings=False)
+
+    def test_top_20_and_category_filter_in_pdf_and_powerpoint(self):
+        import re
+        path = self.directory / "custom_source.csv"
+        with path.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream, delimiter=";")
+            writer.writerow(["Kostenstelle", "Kostenart", "CO-Belegzeilentext", "Jan 2025"])
+            for idx in range(1, 23):
+                writer.writerow(["A", "Material", f"{idx:03d} / Produkt {idx}", idx])
+            writer.writerow(["A", "Medikamente", "099 / Abgewählt", 50000])
+        result = import_csv(path)
+        config = ReportConfig(("A",), cost_types=("Material",))
+        options = CustomReportOptions(scope="both", top_n=20, monthly=False)
+        report = build_standard_report(result, config, station_aliases={})
+        pages = build_report_pages(report, "custom", options=options)
+        self.assertIn("Material", pages[0].lines)
+        overview = [p for p in pages if p.title == "Kostenübersicht"]
+        self.assertEqual(len(overview), 1)
+        self.assertEqual(overview[0].metric, "253,00 EUR")
+        ranking = [p for p in pages if p.title.startswith("Top 20")]
+        self.assertEqual([len(p.chart.categories) for p in ranking], [10, 10])
+        self.assertTrue(ranking[1].chart.categories[0].startswith("11. "))
+        self.assertEqual(tuple(x for p in ranking for x in p.chart.series[0].cents),
+                         tuple(i * 100 for i in range(22, 2, -1)))
+        self.assertFalse(any(p.chart.kind == "line" for p in pages if p.chart))
+        pdf, pptx = (self.directory / "individuell.pdf", self.directory / "individuell.pptx")
+        response = create_reports(result, config, (pdf, pptx), profile="custom", design="dhzc", options=options)
+        self.assertEqual(response.errors, ())
+        self.assertEqual(response.created, (pdf, pptx))
+        slides = Presentation(pptx).slides
+        self.assertEqual(len(re.findall(rb"/Type /Page\b", pdf.read_bytes())), len(slides))
+        self.assertEqual(len(slides), len(pages) + 1)
+        exported = [sh.chart for slide in slides for sh in slide.shapes if sh.has_chart]
+        self.assertEqual(tuple(x for chart in exported[-2:] for x in chart.series[0].values),
+                         tuple(range(22, 2, -1)))
 
     def test_dhzc_template_preserved(self):
         path = self.directory / "dhzc.pptx"

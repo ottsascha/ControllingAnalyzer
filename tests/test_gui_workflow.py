@@ -44,9 +44,25 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), b"existing")
 
     def test_actual_dual_export(self):
-        result = load_source(self.source).assessment.result
+        from openpyxl import Workbook
+        path = self.folder / "raw.xlsx"
+        workbook = Workbook()
+        ws = workbook.active
+        ws.append(["Exportdatum", "08.12.2026"])
+        ws.cell(18, 1, "Kostenstelle")
+        ws.cell(18, 2, "Kostenart")
+        ws.cell(18, 3, "CO-Belegzeilentext")
+        ws.cell(18, 4, "Jan 2025")
+        ws.append(["Chirurgie A", "Material", "1 / Produkt", 12.34])
+        ws.append(["Chirurgie B", "Material", "1 / Produkt", 23.45])
+        workbook.save(path)
+        workbook.close()
+        assessment = load_source(path).assessment
+        self.assertEqual(assessment.quality.status, "GRÜN")
+        result = assessment.result
+        self.assertEqual(result.source_cost_centers, ("Chirurgie A", "Chirurgie B"))
         paths = output_paths(self.folder, "report", ("pdf", "pptx"))
-        response = create_reports(result, ReportConfig(("A",), 2025, (Period(2025, 1),)),
+        response = create_reports(result, ReportConfig(("Chirurgie A",), 2025, (Period(2025, 1),)),
                                   paths, profile="management", design="neutral")
         self.assertEqual(response.created, paths)
         self.assertFalse(response.errors)

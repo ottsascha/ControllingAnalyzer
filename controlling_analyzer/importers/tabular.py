@@ -6,6 +6,7 @@ from ..validation import ImportValidationError, looks_like_sum, parse_cents, spl
 
 REQUIRED = {"Kostenstelle", "Kostenart", "CO-Belegzeilentext"}
 OPTIONAL = {"Kostenart_1", "Kostenart_2", "CO-Belegnummer"}
+METADATA = REQUIRED | OPTIONAL | {"Kostenstellen-ID"}
 MONTHS = {
     name: month
     for month, names in enumerate((
@@ -18,7 +19,7 @@ MONTHS = {
 }
 
 
-def parse_period(label: str, supplied_year: int | None):
+def month_label_parts(label: str) -> tuple[int | None, int] | None:
     s = label.strip().casefold()
     parts = [p for p in re.split(r"[\s./_-]+", s) if p]
     year = None
@@ -38,6 +39,14 @@ def parse_period(label: str, supplied_year: int | None):
             month = int(token)
     if month is None or not 1 <= month <= 12:
         return None
+    return year, month
+
+
+def parse_period(label: str, supplied_year: int | None):
+    parts = month_label_parts(label)
+    if parts is None:
+        return None
+    year, month = parts
     if year is None:
         year = supplied_year
     if year is None:
@@ -50,7 +59,7 @@ def parse_period(label: str, supplied_year: int | None):
 def read_table(reader, *, year: int | None = None,
                column_years: dict[int, int] | None = None,
                header_row: int = 1) -> ImportResult:
-    """Validate normalized tabular rows supplied by either importer."""
+    """Validate normalized rows. An adapter may mark a confirmed subtotal with None."""
     overrides = dict(column_years or {})
     if year is not None and (not isinstance(year, int) or not 1900 <= year <= 2199):
         raise ImportValidationError("Ungültiges Berichtsjahr.")
@@ -63,7 +72,7 @@ def read_table(reader, *, year: int | None = None,
     meta = {}
     periods = {}
     for i, label in enumerate(header):
-        if label in REQUIRED | OPTIONAL:
+        if label in METADATA:
             if label in meta or i + 1 in overrides:
                 raise ImportValidationError(f"Mehrdeutige Metadatenspalte {i+1}.")
             meta[label] = i
@@ -94,6 +103,9 @@ def read_table(reader, *, year: int | None = None,
     issues["missing_optional_columns"] = len(OPTIONAL - meta.keys())
     rows = empty = 0
     for line, row in enumerate(reader, header_row + 1):
+        if row is None:
+            issues["skipped_summary_rows"] += 1
+            continue
         if not any(v.strip() for v in row):
             issues["blank_lines"] += 1
             continue
@@ -110,7 +122,7 @@ def read_table(reader, *, year: int | None = None,
         if any(not values[label] for label in OPTIONAL & meta.keys()):
             issues["rows_with_empty_optional_values"] += 1
         if values.get("CO-Belegnummer"):
-            booking_keys[tuple(values.get(label, "") for label in sorted(REQUIRED | OPTIONAL))] += 1
+            booking_keys[tuple(values.get(label, "") for label in sorted(METADATA))] += 1
         key = tuple(v.strip() for v in row)
         if key in seen:
             issues["repeated_rows"] += 1

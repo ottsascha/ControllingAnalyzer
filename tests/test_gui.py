@@ -61,14 +61,17 @@ class GuiTests(unittest.TestCase):
         self.assertTrue((self.source.parent / "Controlling_Bericht.pdf").is_file())
 
     def test_red_blocks_and_clears_previous_result(self):
-        write_source(self.source, ("Jan 2025",))
+        write_source(self.source, ("Jan 2025", "Mrz 2025"))
         self.window.start_import(self.source)
         self.wait()
         self.assertTrue(self.window.export_button.isEnabled())
+        self.assertTrue(self.window.quality_explanation.isVisible())
+        self.assertNotIn("Jahresvergleich", self.window.quality_explanation.text())
         self.source.write_text("invalid data", encoding="utf-8")
         self.window.start_import(self.source)
         self.wait()
         self.assertIn("ROT", self.window.quality_badge.text())
+        self.assertFalse(self.window.quality_explanation.isVisible())
         self.assertFalse(self.window.export_button.isEnabled())
         self.assertEqual(self.window.centers.count(), 0)
 
@@ -76,11 +79,54 @@ class GuiTests(unittest.TestCase):
         write_source(self.source, ("Jan 2025", "Feb 2026"))
         self.window.start_import(self.source)
         self.wait()
+        self.assertTrue(self.window.quality_explanation.isVisible())
+        self.assertIn("gesamte Datei", self.window.quality_explanation.text())
+        self.assertIn("dieselben Monate", self.window.quality_explanation.text())
         self.assertIsNone(self.window.year.currentData())
         self.assertFalse(self.window.export_button.isEnabled())
         self.window.year.setCurrentIndex(self.window.year.findData(2025))
         self.assertEqual(checked_values(self.window.months), (Period(2025, 1),))
         self.assertTrue(self.window.export_button.isEnabled())
+        self.assertTrue(self.window.quality_explanation.isVisible())
+
+    def test_custom_profile_controls_and_export(self):
+        from zipfile import ZipFile
+
+        self.source.write_text(
+            "Kostenstelle;Kostenart;CO-Belegzeilentext;Jan 2025\n"
+            "A;Material;001 / Produkt;10\nA;Medikamente;002 / Präparat;30\n",
+            encoding="utf-8",
+        )
+        self.window.start_import(self.source)
+        self.wait()
+        self.assertFalse(self.window.custom_box.isVisible())
+        self.window.profile.setCurrentIndex(self.window.profile.findData("custom"))
+        self.assertTrue(self.window.custom_box.isVisible())
+        self.assertEqual(set(checked_values(self.window.cost_types)), {"Material", "Medikamente"})
+        self.window.check_all(self.window.cost_types, False)
+        self.assertFalse(self.window.export_button.isEnabled())
+        self.window.profile.setCurrentIndex(self.window.profile.findData("standard"))
+        self.assertTrue(self.window.export_button.isEnabled())
+        self.window.profile.setCurrentIndex(self.window.profile.findData("custom"))
+        for i in range(self.window.cost_types.count()):
+            item = self.window.cost_types.item(i)
+            if item.text() == "Material":
+                from PySide6.QtCore import Qt
+                item.setCheckState(Qt.CheckState.Checked)
+        self.window.overview.setChecked(False)
+        self.window.monthly.setChecked(False)
+        self.window.rankings.setChecked(False)
+        self.assertFalse(self.window.export_button.isEnabled())
+        self.window.rankings.setChecked(True)
+        self.window.top_n.setCurrentIndex(self.window.top_n.findData(3))
+        self.window.pdf.setChecked(False)
+        self.window.start_export()
+        self.wait()
+        self.assertTrue(self.window.open_pptx.isEnabled(), self.window.status.text())
+        with ZipFile(self.source.parent / "Controlling_Bericht.pptx") as archive:
+            slides = b"".join(archive.read(p) for p in archive.namelist()
+                              if p.startswith("ppt/slides/slide") and p.endswith(".xml"))
+        self.assertIn(b"Top 3 Positionen", slides)
 
     def test_year_prompt(self):
         write_source(self.source, ("Jan",))

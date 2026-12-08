@@ -52,7 +52,7 @@ def _scope_lines(scope):
     return wrap(scope, 100)[:2]
 
 
-def export_pdf(report, path, *, profile="detail", design="neutral"):
+def export_pdf(report, path, *, profile="detail", design="neutral", options=None):
     from reportlab.pdfgen import canvas
     from reportlab.lib.colors import HexColor
     from reportlab.lib.utils import ImageReader
@@ -66,7 +66,7 @@ def export_pdf(report, path, *, profile="detail", design="neutral"):
     pdfmetrics.registerFont(TTFont("ReportSansBold", str(font_dir / "DejaVuSans-Bold.ttf")))
 
     branded = _design(design)
-    pages = build_report_pages(report, profile)
+    pages = build_report_pages(report, profile, options=options)
     period = period_label(report.periods)
     page_count = len(pages) + int(branded)
     left = 73.5 if branded else 40
@@ -74,7 +74,7 @@ def export_pdf(report, path, *, profile="detail", design="neutral"):
 
     def write(temp):
         c = canvas.Canvas(str(temp), pagesize=(W, H))
-        c.setTitle("Controlling-Standardbericht")
+        c.setTitle(PROFILE_NAMES[profile] if profile == "custom" else "Controlling-Standardbericht")
 
         def text(value, x, y, size, color=NAVY, bold=False):
             c.setFillColor(HexColor(color))
@@ -144,7 +144,7 @@ def export_pdf(report, path, *, profile="detail", design="neutral"):
     return _atomic_export(path, ".pdf", write)
 
 
-def export_pptx(report, path, *, profile="detail", design="neutral"):
+def export_pptx(report, path, *, profile="detail", design="neutral", options=None):
     from pptx import Presentation
     from pptx.chart.data import CategoryChartData
     from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION, XL_TICK_LABEL_POSITION, XL_MARKER_STYLE, XL_LABEL_POSITION
@@ -157,7 +157,7 @@ def export_pptx(report, path, *, profile="detail", design="neutral"):
     from openpyxl.utils import get_column_letter
 
     branded = _design(design)
-    pages = build_report_pages(report, profile)
+    pages = build_report_pages(report, profile, options=options)
     period = period_label(report.periods)
     page_count = len(pages) + int(branded)
     left = 73.5 if branded else 40

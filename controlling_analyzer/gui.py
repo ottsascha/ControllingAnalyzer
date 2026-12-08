@@ -2,7 +2,7 @@
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, Signal, QUrl
+from PySide6.QtCore import Qt, QThread, QTimer, Signal, QUrl
 from PySide6.QtGui import QDesktopServices, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 
 from .analytics import ReportConfig
 from .gui_workflow import load_source, output_paths, create_reports
+from .report_plan import CustomReportOptions, SCOPE_CHOICES, TOP_COUNTS
 from .station_selection import DHZC_DEFAULT_REPORT_STATIONS, resolve_station_selection
 
 MONTH_NAMES = ("Januar", "Februar", "März", "April", "Mai", "Juni",
@@ -155,6 +156,11 @@ class MainWindow(QMainWindow):
         qlayout = QVBoxLayout(self.quality_box)
         self.quality_badge = QLabel("Noch keine Datei")
         qlayout.addWidget(self.quality_badge, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.quality_explanation = QLabel()
+        self.quality_explanation.setWordWrap(True)
+        self.quality_explanation.setTextFormat(Qt.TextFormat.PlainText)
+        self.quality_explanation.hide()
+        qlayout.addWidget(self.quality_explanation)
         self.summary = QLabel("Importiere einen Export, um die Daten zu prüfen.")
         self.summary.setWordWrap(True)
         self.summary.setTextFormat(Qt.TextFormat.PlainText)
@@ -207,8 +213,49 @@ class MainWindow(QMainWindow):
         c.addLayout(month_buttons)
         c.addWidget(self.months)
         self.profile = QComboBox()
-        for label, value in (("Management", "management"), ("Standard", "standard"), ("Detail", "detail")):
+        for label, value in (("Management", "management"), ("Standard", "standard"),
+                             ("Detail", "detail"), ("Benutzerdefiniert", "custom")):
             self.profile.addItem(label, value)
+        self.custom_box = QGroupBox("Individuelle Auswertung")
+        custom = QVBoxLayout(self.custom_box)
+        choices = QGridLayout()
+        self.scope = QComboBox()
+        for label, value in SCOPE_CHOICES:
+            self.scope.addItem(label, value)
+        self.top_n = QComboBox()
+        for count in TOP_COUNTS:
+            self.top_n.addItem(f"Top {count}", count)
+        self.top_n.setCurrentIndex(self.top_n.findData(10))
+        choices.addWidget(QLabel("Stationen darstellen"), 0, 0)
+        choices.addWidget(self.scope, 0, 1)
+        choices.addWidget(QLabel("Rangliste"), 1, 0)
+        choices.addWidget(self.top_n, 1, 1)
+        choices.setColumnStretch(1, 1)
+        custom.addLayout(choices)
+
+        self.overview = QCheckBox("Kostenübersicht")
+        self.monthly = QCheckBox("Monatsverlauf")
+        self.rankings = QCheckBox("Top-Positionen")
+        sections = QGridLayout()
+        for i, check in enumerate((self.overview, self.monthly, self.rankings)):
+            check.setChecked(True)
+            sections.addWidget(check, i // 2, i % 2, alignment=Qt.AlignmentFlag.AlignLeft)
+            check.toggled.connect(self.update_enabled)
+        custom.addLayout(sections)
+
+        cost_buttons = QHBoxLayout()
+        cost_buttons.addWidget(QLabel("Kostenarten"))
+        cost_buttons.addStretch(1)
+        self.cost_types = QListWidget()
+        self.cost_types.setFixedHeight(120)
+        cost_buttons.addWidget(button("Alle", lambda: self.check_all(self.cost_types, True)))
+        cost_buttons.addWidget(button("Keine", lambda: self.check_all(self.cost_types, False)))
+        custom.addLayout(cost_buttons)
+        custom.addWidget(self.cost_types)
+        self.custom_hint = QLabel()
+        self.custom_hint.setWordWrap(True)
+        custom.addWidget(self.custom_hint)
+        c.addWidget(self.custom_box)
         self.design = QComboBox()
         for label, value in (("Neutral", "neutral"), ("DHZC", "dhzc")):
             self.design.addItem(label, value)
@@ -264,6 +311,7 @@ class MainWindow(QMainWindow):
         results.addStretch()
         outer.addLayout(results)
         self.centers.itemChanged.connect(self.update_enabled)
+        self.cost_types.itemChanged.connect(self.update_enabled)
         self.months.changed.connect(self.update_enabled)
         self.year.currentIndexChanged.connect(self.update_months)
         self.profile.currentIndexChanged.connect(self.update_hint)
@@ -275,21 +323,42 @@ class MainWindow(QMainWindow):
         self.update_enabled()
 
     def update_hint(self):
+        profile = self.profile.currentData()
         self.profile.setToolTip({
             "management": "Kompakter Überblick: wesentliche Kosten und Top-Positionen.",
             "standard": "Ausführlicher Bericht nach Kostenarten und Stationen.",
             "detail": "Alle Einzeltrends; kann mehrere hundert Seiten umfassen.",
-        }[self.profile.currentData()])
+            "custom": "Stationsdarstellung, Kostenarten, Rangliste und Auswertungen auswählen.",
+        }[profile])
+        self.custom_box.setVisible(profile == "custom")
+        if profile == "custom" and self.isVisible():
+            QTimer.singleShot(0, self.show_custom_options)
+        self.update_enabled()
+
+    def show_custom_options(self):
+        if self.profile.currentData() == "custom":
+            self.config_scroll.ensureWidgetVisible(self.custom_box, 0, 8)
 
     def update_enabled(self, *args):
         ready = bool(self.assessment and self.assessment.result is not None
                      and self.assessment.quality.can_generate_report)
         busy = self.job is not None
+        is_custom = self.profile.currentData() == "custom"
+        issue = ""
+        if ready and is_custom:
+            if not checked_values(self.cost_types):
+                issue = "Bitte mindestens eine Kostenart auswählen."
+            elif not any(box.isChecked() for box in (self.overview, self.monthly, self.rankings)):
+                issue = "Bitte mindestens eine Auswertung auswählen."
+        self.custom_hint.setText(issue)
+        self.custom_hint.setVisible(bool(issue))
+        self.top_n.setEnabled(self.rankings.isChecked())
         self.controls.setEnabled(not busy)
         self.config_box.setEnabled(ready and not busy)
         self.export_box.setEnabled(ready and not busy)
         self.export_button.setEnabled(ready and not busy and bool(checked_values(self.centers))
             and bool(checked_values(self.months)) and self.year.currentData() is not None
+            and not issue
             and (self.pdf.isChecked() or self.pptx.isChecked())
             and bool(self.folder.text().strip()) and bool(self.name.text().strip()))
         self.open_pdf.setEnabled(not busy and any(p.suffix == ".pdf" for p in self.created))
@@ -351,11 +420,14 @@ class MainWindow(QMainWindow):
         self.assessment = None
         self.created = ()
         self.centers.clear()
+        self.cost_types.clear()
         self.resize_station_list()
         self.year.clear()
         self.months.clear()
         self.quality_badge.setText("Import läuft …")
         self.quality_badge.setStyleSheet("")
+        self.quality_explanation.clear()
+        self.quality_explanation.hide()
         self.summary.clear()
         self.findings.clear()
         self.run_job(lambda progress: load_source(path, year=year, sheet=sheet),
@@ -371,6 +443,15 @@ class MainWindow(QMainWindow):
         self.quality_badge.setStyleSheet(
             f"font-size: 20px; font-weight: bold; color: {foreground}; "
             f"background-color: {background}; border-radius: 6px; padding: 4px 10px;")
+        explanation = ""
+        if quality.status == "GELB":
+            explanation = ("Ein Bericht kann erstellt werden. Die Ampel bewertet die gesamte Datei, "
+                           "auch bei Auswahl eines einzelnen Berichtsjahres.")
+            if any(f.code == "different_year_coverage" for f in quality.findings):
+                explanation += ("\nDie Jahre decken unterschiedliche Monate ab. Wähle für einen "
+                                "Jahresvergleich dieselben Monate in beiden Jahren.")
+        self.quality_explanation.setText(explanation)
+        self.quality_explanation.setVisible(bool(explanation))
         self.findings.setPlainText("\n\n".join(
             f"[{f.severity}] {f.message}" + (f" ({f.count})" if f.count is not None else "")
             + ("\n" + "\n".join(f.details) if f.details else "") for f in quality.findings))
@@ -403,6 +484,10 @@ class MainWindow(QMainWindow):
         for label in result.source_cost_centers:
             add_checked(self.centers, label, label)
         self.centers.blockSignals(False)
+        self.cost_types.blockSignals(True)
+        for label in result.source_cost_types:
+            add_checked(self.cost_types, label, label)
+        self.cost_types.blockSignals(False)
         self.resize_station_list()
         years = sorted({p.year for p in result.periods}, reverse=True)
         self.year.blockSignals(True)
@@ -466,12 +551,21 @@ class MainWindow(QMainWindow):
         except (ValueError, OSError) as exc:
             QMessageBox.warning(self, "Ausgabepfad prüfen", str(exc))
             return
-        config = ReportConfig(checked_values(self.centers), self.year.currentData(), checked_values(self.months))
-        result = self.assessment.result
         profile, design = self.profile.currentData(), self.design.currentData()
+        options = None
+        cost_types = None
+        if profile == "custom":
+            selected = checked_values(self.cost_types)
+            if len(selected) != self.cost_types.count():
+                cost_types = selected
+            options = CustomReportOptions(self.scope.currentData(), self.top_n.currentData(),
+                self.overview.isChecked(), self.monthly.isChecked(), self.rankings.isChecked())
+        config = ReportConfig(checked_values(self.centers), self.year.currentData(),
+                              checked_values(self.months), cost_types=cost_types)
+        result = self.assessment.result
         self.created = ()
         self.run_job(lambda progress: create_reports(result, config, paths, profile=profile,
-            design=design, progress=progress), self.export_done, "Bericht wird vorbereitet …")
+            design=design, options=options, progress=progress), self.export_done, "Bericht wird vorbereitet …")
 
     def export_done(self, response):
         self.created = response.created

@@ -1,6 +1,7 @@
 import csv
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -8,6 +9,7 @@ from openpyxl import Workbook
 
 from controlling_analyzer.importers import import_csv, import_file, import_xlsx
 from controlling_analyzer.models import Period
+from controlling_analyzer.quality import assess_quality
 from controlling_analyzer.validation import ImportValidationError
 
 
@@ -100,9 +102,104 @@ class XLSXImportTests(unittest.TestCase):
         second.append(META + ["Jan"])
         second.append(self.row() + [2])
         self.save(wb)
-        with self.assertRaises(ImportValidationError):
+        with self.assertRaises(ImportValidationError) as error:
             import_xlsx(self.file, year=2025)
+        self.assertIn("„Export“, Zeile 1", str(error.exception))
+        self.assertIn("„Zweiter Export“, Zeile 1", str(error.exception))
         self.assertEqual(import_xlsx(self.file, year=2025, sheet="Zweiter Export").total_cents, 200)
+
+    def test_raw_export_is_equivalent_to_cleaned_export(self):
+        months = ["Jan", date(2025, 2, 1)]
+        rows = [self.row(center="Chirurgie Nord") + [1234.56, 0],
+                self.row(center="Chirurgie Süd", doc=11) + [None, -34.56]]
+        clean_path = self.file.with_name("clean.xlsx")
+        clean = self.workbook(months, rows)
+        clean.save(clean_path)
+        clean.close()
+        expected = import_xlsx(clean_path, year=2025)
+        for preamble in (12, 18, 60):
+            with self.subTest(preamble=preamble):
+                raw = self.workbook(months, rows)
+                ws = raw.active
+                ws.insert_rows(1, preamble)
+                ws["A1"] = "Erstellt am"
+                ws["B1"] = date(2026, 12, 8)
+                for column, value in enumerate(META + ["Parameter"], 1):
+                    ws.cell(2, column, value)
+                ws["A3"] = "Benutzerangabe"
+                ws["J3"] = "Exportparameter außerhalb der späteren Tabelle"
+                self.save(raw)
+                actual = import_xlsx(self.file, year=2025)
+                self.assertEqual(
+                    [replace(b, source_row=b.source_row - preamble) for b in actual.bookings],
+                    expected.bookings,
+                )
+                self.assertEqual(actual.source_rows, expected.source_rows)
+                self.assertEqual(actual.periods, expected.periods)
+                self.assertEqual(actual.source_cost_centers, ("Chirurgie Nord", "Chirurgie Süd"))
+                self.assertEqual(actual.source_station_period_totals, expected.source_station_period_totals)
+                self.assertEqual(actual.totals_by_period, expected.totals_by_period)
+                self.assertEqual(actual.total_cents, expected.total_cents)
+                with self.assertRaisesRegex(ImportValidationError, "Jahresangabe fehlt"):
+                    import_xlsx(self.file)
+
+    def test_header_without_valid_month_is_not_a_candidate(self):
+        self.save(self.workbook(["2025-13"], [self.row() + [4]]))
+        with self.assertRaisesRegex(ImportValidationError, "mindestens eine gültige Monatsspalte"):
+            import_xlsx(self.file, year=2025)
+
+    def test_sap_raw_export_with_split_month_headers_and_result_rows(self):
+        wb = Workbook()
+        ws = wb.active
+        ws.append(["Exportdatum", date(2026, 12, 8)])
+        ws.append([None] * 7 + ["Betrag", "Betrag"])
+        ws.append([None] * 6 + ["KalJahr/Monat", "12.2024", "01.2025"])
+        ws.append(["Hierarchie-Ebene 5", "Kostenstelle der Charité", None,
+                   "Kostenart", None, "CO-Belegzeilentext", "CO-Belegnummer", "EUR", "EUR"])
+        ws.merge_cells("B4:C4")
+        ws.merge_cells("D4:E4")
+        ws.append(["Sachaufwand", "Station A", "001", "660000", "Arzneimittel",
+                   "001 / Ergebnis eines Tests", "00001", 123.45, None])
+        ws.append(["Sachaufwand", "Station A", "001", "660000", "Arzneimittel",
+                   "001 / Ergebnis eines Tests", "Ergebnis", "=SUM(H5)", None])
+        ws.append(["Sachaufwand", "Station A", "001", "660010", "Verbrauchsmaterial",
+                   "002 / Material", "00002", None, -23.45])
+        ws.append(["Sachaufwand", "Station A", "001", "660010", "Verbrauchsmaterial",
+                   "Ergebnis", None, None, -23.45])
+        ws.merge_cells("F8:G8")
+        ws.append(["Sachaufwand", "Station A", "001", "Ergebnis", None, None, None, 123.45, -23.45])
+        ws.append(["Sachaufwand", "Ergebnis", None, None, None, None, None, 123.45, -23.45])
+        ws.append(["Gesamtergebnis", None, None, None, None, None, None, 123.45, -23.45])
+        self.save(wb)
+
+        result = import_xlsx(self.file)
+        self.assertEqual(result.periods, (Period(2024, 12), Period(2025, 1)))
+        self.assertEqual(result.source_rows, 2)
+        self.assertEqual([b.source_row for b in result.bookings], [5, 7])
+        self.assertEqual(result.source_cost_centers, ("Station A",))
+        self.assertEqual(result.source_cost_types, ("Arzneimittel", "Verbrauchsmaterial"))
+        self.assertEqual(result.bookings[0].cost_type_2, "660000")
+        self.assertEqual(result.bookings[0].document_number, "00001")
+        self.assertEqual(result.total_cents, 10000)
+        self.assertEqual(result.source_station_period_totals, {
+            ("Station A", Period(2024, 12)): 12345,
+            ("Station A", Period(2025, 1)): -2345,
+        })
+        self.assertEqual(result.issues["skipped_summary_rows"], 5)
+        quality = assess_quality(result)
+        self.assertTrue(quality.can_generate_report)
+        self.assertEqual(next(f.count for f in quality.findings if f.code == "skipped_summary_rows"), 5)
+
+    def test_ambiguous_headers_on_the_same_sheet_report_both_rows(self):
+        wb = self.workbook(["Jan"], [self.row() + [1]])
+        wb.active.cell(72, 1, "Kostenstelle")
+        for column, value in enumerate((META + ["Jan"])[1:], 2):
+            wb.active.cell(72, column, value)
+        self.save(wb)
+        with self.assertRaises(ImportValidationError) as error:
+            import_xlsx(self.file, year=2025, sheet="Export")
+        self.assertIn("„Export“, Zeile 1", str(error.exception))
+        self.assertIn("„Export“, Zeile 72", str(error.exception))
 
     def test_formula_rejected(self):
         self.save(self.workbook(["Jan"], [self.row() + ["=1+2"]]))

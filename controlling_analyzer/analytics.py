@@ -12,6 +12,7 @@ class ReportConfig:
     cost_centers: tuple[str, ...] | None = None
     year: int | None = None
     periods: tuple[Period, ...] | None = None
+    cost_types: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,7 @@ class StandardReport:
     group: ScopeCosts
     stations: tuple[ScopeCosts, ...]
     quality: QualityReport
+    selected_cost_types: tuple[str, ...] | None = None
 
 
 def resolve_periods(result: ImportResult, config: ReportConfig) -> tuple[Period, ...]:
@@ -165,6 +167,8 @@ def validate_report(report: StandardReport):
     for scope in (report.group, *report.stations):
         if len({c.name for c in scope.categories}) != len(scope.categories):
             raise ImportValidationError("Interner Fehler: doppelte Kostenart.")
+        if report.selected_cost_types is not None and not {c.name for c in scope.categories} <= set(report.selected_cost_types):
+            raise ImportValidationError("Interner Fehler: Bericht enthält eine abgewählte Kostenart.")
         for items in (scope.items, *(c.items for c in scope.categories)):
             if len({i.key for i in items}) != len(items) or tuple(sorted(items, key=lambda i: (-i.total_cents, i.key))) != items:
                 raise ImportValidationError("Interner Fehler: ungültige Positionsrangfolge.")
@@ -204,20 +208,35 @@ def build_standard_report(result: ImportResult, config: ReportConfig = ReportCon
     centers = quality.resolved_cost_centers
     if not centers:
         raise ImportValidationError("Keine Kostenstellen im Bericht ausgewählt.")
+    selected_types = None if config.cost_types is None else tuple(sorted(set(config.cost_types)))
+    if selected_types is not None:
+        if not selected_types:
+            raise ImportValidationError("Bitte mindestens eine Kostenart auswählen.")
+        if set(selected_types) - set(result.source_cost_types):
+            raise ImportValidationError("Ausgewählte Kostenarten fehlen im Export.")
+    type_filter = None if selected_types is None else set(selected_types)
     index = {p: i for i, p in enumerate(periods)}
     group = _ScopeAccumulator(len(periods))
     station_acc = {c: _ScopeAccumulator(len(periods)) for c in centers}
     for b in result.bookings:
-        if b.cost_center in station_acc and b.period in index:
+        if (b.cost_center in station_acc and b.period in index
+                and (type_filter is None or b.cost_type in type_filter)):
             group.add(b, index[b.period])
             station_acc[b.cost_center].add(b, index[b.period])
     scopes = tuple(station_acc[c].finish((c,)) for c in centers)
+    control_totals = result.source_station_period_totals
+    if type_filter is not None:
+        # Rebuild the controls from source bookings restricted to these categories.
+        control_totals = Counter()
+        for booking in result.bookings:
+            if booking.cost_type in type_filter:
+                control_totals[(booking.cost_center, booking.period)] += booking.amount_cents
     for scope in scopes:
-        independently_imported = tuple(result.source_station_period_totals.get((scope.cost_centers[0], p), 0) for p in periods)
+        independently_imported = tuple(control_totals.get((scope.cost_centers[0], p), 0) for p in periods)
         _require_equal(scope.monthly_cents, independently_imported, "Stationsmonate / Quelle")
-    report = StandardReport(periods, group.finish(centers), scopes, quality)
+    report = StandardReport(periods, group.finish(centers), scopes, quality, selected_types)
     validate_report(report)
     quality = QualityReport((*quality.findings, Finding(
         "report_reconciliation_passed", Severity.INFO,
         "Berichtsauswahl, Stations-, Kostenarten- und Positionssummen stimmen centgenau überein.")), centers)
-    return StandardReport(periods, report.group, scopes, quality)
+    return StandardReport(periods, report.group, scopes, quality, selected_types)
